@@ -43,7 +43,7 @@ Typical output on an Exynos 1380 image:
 
 ```
 range               name        size      key        notes
-0x0000000-0x0013000 epbl        0x12df0   9d9d780c   enc 0x7000-0xc000
+0x0000000-0x0013000 epbl        0x12df0   9d9d780c   enc 0x6110-0xc510
 0x0013000-0x0097000 bl2         0x83df0   9ef826e8
 0x00ed000-0x00ef000 dpm         0x1df0    9d9d780c
 0x00f1000-0x04f1000 bootloader  0x3ffdf0  9ef826e8

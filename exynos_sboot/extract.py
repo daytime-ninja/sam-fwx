@@ -108,6 +108,27 @@ def _mark_encrypted(data: bytes, img: Image) -> None:
           if _entropy(data[o:o + BLOCK]) > 7.9]
     if hi:
         img.encrypted_range = [hi[0], hi[-1] + BLOCK]
+    if img.name == "epbl":
+        # Exact range from EPBL's own self-decrypt block (the routine called first thing from the
+        # cold-boot entry, at +0x158 in the plaintext head). Layout of the block:
+        #   marker-0x7c  34-byte SSS key blob ("SS" ... "SEKS")
+        #   marker-0x20  32-byte expected digest of the decrypted body
+        #   marker       "EBHEEBRS" + 4-byte state tag, one of FAIL / EL3F / STAR / SUCC (table at +0x760)
+        #   marker+0x1c  start of the AES-encrypted body, decrypted in place by the SSS engine
+        m = data.find(b"EBHEEBRS", img.start, img.data_end)
+        if m != -1:
+            enc_start = m + 0x1c
+            # the body is followed by zero padding; later plaintext tables (e.g. the block at +0xf000)
+            # are not part of the ciphertext, so stop at the first 32-byte zero run
+            z = data.find(b"\0" * 32, enc_start, img.data_end)
+            enc_end = z if z != -1 else img.data_end
+            img.encrypted_range = [enc_start, enc_end]
+            img.extras["self_decrypt"] = {
+                "key_blob": m - 0x7c,
+                "expected_digest": m - 0x20,
+                "marker": m,
+                "state_tag": data[m + 8:m + 12].hex(),
+            }
 
 
 def analyze(path: str) -> Layout:
