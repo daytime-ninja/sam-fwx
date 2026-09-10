@@ -1,0 +1,38 @@
+# Firmware inputs and extraction outputs never belong in the repo
+*.bin
+*.img
+*.tar
+*.tar.md5
+*.lz4
+*.sig
+*.sig.raw
+*_extracted/
+extracted/
+pk_out/
+layout.json
+
+# IDA / analysis artefacts
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.elf
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
