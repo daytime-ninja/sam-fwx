@@ -22,10 +22,15 @@ classifiers = [
 
 [project.scripts]
 exynos-sboot = "exynos_sboot.cli:main"
+exynos-fw = "exynos_fw.cli:main"
+
+[project.optional-dependencies]
+# optional accelerator for LZ4 frames; the pure-Python decoder is used otherwise
+fast = ["lz4>=4"]
 
 [project.urls]
 Homepage = "https://github.com/daytime-ninja/sam-fwx"
 Issues = "https://github.com/daytime-ninja/sam-fwx/issues"
 
 [tool.setuptools]
-packages = ["exynos_sboot"]
+packages = ["exynos_sboot", "exynos_fw"]

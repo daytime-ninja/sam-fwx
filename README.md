@@ -256,6 +256,22 @@ TEEGRIS lived inside `sboot.bin` in the clear, and it stayed that way through
 the last updates in 2023, so the encryption is tied to the chip generation,
 not to a date.
 
+## Full-firmware extraction (`exynos-fw`)
+
+The `exynos_fw` package extracts from the whole Odin package, not just `sboot.bin`:
+TEEGRIS `tzar.img`, trustlets (with signature and certificate-chain checks), vendor
+libraries, framework jars (including those inside APEX and compressed APEX), and
+vendor SELinux policy. Every layer is verified (vbmeta hash trees, CRCs, exact binary
+parses) and results are cached. It prints JSON for scripts:
+
+```bash
+python -m exynos_fw extract <firmware dir> -o <out> --cache <cache dir>
+python -m exynos_fw verify <out>
+```
+
+See [docs/exynos_fw.md](docs/exynos_fw.md) for commands, output layout, what is
+verified, and the formats reversed along the way.
+
 ## Tests
 
 The tests build a synthetic image with the real structure, so no proprietary

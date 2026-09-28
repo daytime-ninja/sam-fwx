@@ -1,0 +1,126 @@
+# exynos-fw: full-firmware extraction pipeline
+
+`exynos_fw` takes a Samsung Odin firmware directory (`BL_*.tar.md5`, `AP_*.tar.md5`, ...)
+and produces a verified, cached, indexed tree of:
+
+| Category | What | Where it comes from |
+|---|---|---|
+| `tzar` | TEEGRIS startup archive: libs, daemons, drivers, `tzinitd` + `*.tzrc`, `policydb.bin`, `build_sl.prop`, rootcert libraries | BL `tzar.img` |
+| `trustlets` | TEEGRIS TAs and drivers (SEC2/SEC3), Kinibi MCLF trustlets, encrypted TA containers, TUI resources | vendor `/tee`, `/app/mcRegistry`, content-sniffed files in vendor/odm, vendor APEX payloads |
+| `vendor-libs` | every `.so` under `/lib` and `/lib64` | vendor, odm, vendor APEX payloads |
+| `framework` | framework jars | system `/system/framework`, `/system/system_ext/framework`, product `/framework`, APEX `/javalib` (incl. compressed APEX) |
+| `sepolicy` | vendor-side SELinux policy | vendor and odm `/etc/selinux` |
+
+Pure Python 3.8+, standard library only. The `lz4` wheel is used as an optional
+accelerator for the 7 GB `super.img.lz4` stream; the built-in LZ4 decoder produces
+identical bytes (tested) and is what the Rust port should mirror.
+
+## Commands
+
+Every command prints one JSON document on stdout; progress goes to stderr.
+Exit codes: `0` verified, `1` finished but something failed verification, `2` usage/input error.
+
+```bash
+python -m exynos_fw scan    D:/SAMFW.COM_SM-A356E_...            # packages and members, no extraction
+python -m exynos_fw extract D:/SAMFW.COM_SM-A356E_... -o D:/fwx_out --cache D:/fwx_cache [--only tzar,trustlets] [--verify-md5]
+python -m exynos_fw verify  D:/fwx_out                           # re-hash + re-validate every output file
+python -m exynos_fw ls      D:/fwx_out --category trustlets --type trustlet
+python -m exynos_fw ls      D:/fwx_out --invalid                  # anything that failed validation
+python -m exynos_fw show    D:/fwx_out 4b45594d5354               # full record (+ trustlet details) by suffix
+python -m exynos_fw cache   stats|find <pattern>|gc [--drop-stages] --cache D:/fwx_cache
+```
+
+`EXYNOS_FW_CACHE` replaces `--cache`. The default cache is `<out>/../.exynos_fw_cache`.
+
+## Output layout (`<out>/<build>/`)
+
+```
+report.json        stages, verification results, counts, errors, warnings
+manifest.jsonl     one record per file: path, source chain, sha256, size, type, valid,
+                   errors, info (ELF soname/needed/build-id, dex stats, ...), SELinux label,
+                   mode/uid/gid, symlink target
+fs/BL/tzar.img!/...                                      tzar archive entries
+fs/vendor/lib64/libfoo.so                                partition files, on-device paths
+fs/vendor/apex/X.apex!apex_payload.img!/lib64/libbar.so  '!' marks a container boundary
+fs/system/system/apex/Y.apex!original_apex!apex_payload.img!/javalib/core-oj.jar
+derived/tzar/tzar.json               archive header, file list, services (tzrc), properties, root certs
+derived/tzar/policydb.json           decoded TEEGRIS policy (types, classes, rules, UUID/IRQ/SMC/memory/name contexts)
+derived/tzar/policydb.rules.txt      one rule per line
+derived/tzar/rootcerts/*.der         s5e8835root, s5e8835dlroot, commonroot
+derived/trustlets/index.json         per trustlet: format, identity, TA properties, cert, signature, chain, policy link
+derived/trustlets/<part>/<uuid>.elf  unwrapped TA ELF
+derived/sepolicy/summary.json        file list, cross-checks
+derived/sepolicy/precompiled_sepolicy.{json,rules.txt}
+```
+
+Source chains in the manifest use the same notation, e.g.
+`AP:super.img:vendor!/apex/X.apex!apex_payload.img!/lib64/libbar.so`.
+
+## What is verified
+
+| Layer | Check |
+|---|---|
+| Odin tar | optional MD5 of the whole tar against the appended line (`--verify-md5`) |
+| LZ4 | frame descriptor checksum, content checksum (native path, or pure path up to 64 MiB) |
+| sparse | chunk accounting, total size, CRC32 chunk / header CRC when present |
+| LP metadata | geometry, header and table SHA-256 |
+| partition images | dm-verity hashtree root against the RSA-verified `vbmeta.img` descriptors (all six on the A35) |
+| EROFS | superblock CRC32C; every inode reachable; per-file read length equals i_size |
+| APEX | payload hashtree against the payload's own signed vbmeta |
+| ELF | header, every segment and section inside the file, dynamic table readable (963 files also cross-checked with pyelftools: 0 disagreements) |
+| jars/zips | CRC32 of every entry, dex adler32 + SHA-1 per dex (v041 containers walked section by section) |
+| trustlets | SEC2: ECDSA-P256 over SHA-256(ELF); SEC3: over SHA-256(ELF + 8-byte extension); leaf cert chained to the tzar root certs; MCLF segment accounting |
+| tzar | archive walk ends exactly at the declared size; root certs verify as self-signed |
+| binary SELinux policies | TEEGRIS `policydb.bin` (v15) and Android `precompiled_sepolicy` (v30) parse to the exact last byte |
+| text policy | CIL parenthesis/statement structure, contexts files field and context syntax, XML well-formed, sha256 files |
+| SELinux cross-checks | system `*_sepolicy_and_mapping.sha256` = SHA-256(cil + platform mapping); every vendor/odm inode label = file_contexts evaluation (2045/2045 on the A35); odm precompiled hashes vs system (reported as info) |
+
+## Caching
+
+* `objects/`: content-addressed store; outputs are hard links into it.
+* `stages/super/<fingerprint>/`: LP partition images and their verification results,
+  keyed by (package path, size, mtime, member offset). About 10.5 GiB for the A35.
+* `index.sqlite`: validation results per sha256 (validator-versioned), which build and path
+  each object was seen in, and per-partition selection results keyed by the partition's
+  AVB root digest. The same partition in another build hits the cache even under a new name.
+
+A35 timings: first run 170 s (90 s of it streaming `super.img.lz4`), cached re-run 2 s.
+`cache gc --drop-stages` frees the partition images; the next run rebuilds them.
+
+## Formats established here (A35, A356EXXSBDZH1)
+
+* **SEC2/SEC3 trustlets**: `magic | u32be elf_size | ELF | [SEC3: u32be 4, u32be 11] |
+  u8 n, "<profile>:<authority>", NUL | u8 m, DER ECDSA sig | u16be k, DER X.509 leaf`.
+  `TA_property` (116 bytes): UUID, single/multi/keep-alive flags, data and stack size,
+  version[20] at 0x1c, description[20] at 0x30, group[32] at 0x54 (words at 0x44 to 0x50 not decoded).
+  `Custom_TA_property`: entries of name[64], u32 type, u32 len, value.
+* **TEEGRIS policydb**: SELinux policydb v15 with target `SecureOS`. The ocontext slots are
+  repurposed: 1 = TA UUID (16 bytes), 2 = IRQ, 3 = physical page range (u64, u64),
+  4 = SMC function id, 5 = named endpoint (socket/service). 469 rules, 55 UUID contexts.
+  Trustlets link to it by UUID; the domain is derived by name (`x_uuid` to `x_t`), and the
+  index marks that as a naming convention.
+* **tzar.img**: see `docs/formats.md`.
+* **Encrypted TA container** (`PRVTEE`): magic `0x1e5be310`, u32 tag `0x20130724`, u32 payload size,
+  high-entropy body. Reported as opaque (`valid: null`).
+
+## Module map (for the Rust port)
+
+| Module | Rust equivalent / crate |
+|---|---|
+| `xxh.py`, `lz4.py` | own code (or `lz4_flex`) |
+| `tarmd5.py` | `tar` + `md-5` |
+| `sparse.py`, `lp.py`, `super_split.py` | own code |
+| `avb.py` | own code; RSA via `num-bigint`, `sha2` |
+| `erofs.py`, `ext4.py` | own code |
+| `elf.py` | own code or `goblin` |
+| `ecdsa.py` | own code or `p256` + `x509-parser` |
+| `trustlet.py`, `tzar.py`, `sepolicy_bin.py`, `labels.py` | own code (`regex` for file_contexts) |
+| `validate.py` | `zip`, `adler`, `sha1`, `quick-xml` |
+| `cache.py` | `rusqlite` |
+| `pipeline.py`, `cli.py` | `clap`, `serde_json` |
+
+## Not covered yet
+
+* Compressed EROFS layouts (Samsung ships uncompressed EROFS; the reader refuses rather than guesses).
+* Other BL images beyond tzar (handled by `exynos_sboot` for sboot and the signed partitions).
+* CP (modem), CSC, boot/vendor_boot ramdisks, kernel modules.
