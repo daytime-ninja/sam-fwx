@@ -4,6 +4,11 @@
 *.tar
 *.tar.md5
 *.lz4
+*.zip
+BL_*/
+AP_*/
+CP_*/
+CSC_*/
 *.sig
 *.sig.raw
 *_extracted/

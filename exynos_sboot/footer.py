@@ -1,9 +1,10 @@
 """Samsung Exynos secure-boot footer, AVB footer and signer-block parsing.
 
-Every signed sub-image in a modern Exynos ``sboot.bin`` (and most other Exynos
-secure-boot partitions) ends with a fixed-size Samsung secure-boot footer::
+Every signed image in a modern Exynos secure-boot partition (``sboot.bin`` and
+its sub-images, ``harx.bin``, ``ldfw.img``, ``tzsw.img``, ``keystorage.bin``,
+``uh.bin``, ...) ends with a fixed-size Samsung secure-boot footer::
 
-    +0x00  u32   footer version   (0x0a on current devices)
+    +0x00  u32   footer version   (0x0a and 0x0b seen; differs per build)
     +0x04  u32   constant         (0x04)
     +0x08  u32   key flag         (selects one of two signing keys; 0 or 1)
     +0x0c  u32   key id tag       (e.g. 0x0c789d9d / 0xe826f89e, little-endian)
@@ -12,22 +13,27 @@ secure-boot partitions) ends with a fixed-size Samsung secure-boot footer::
     +0x68  ...   RSA/ECDSA signature, stored UTF-8 "mangled" (bytes >= 0x80 were
                  widened to c2/c3 xx pairs at build time)
 
-The 4-byte version/constant prefix plus the 16 zero bytes at +0x10 make a
-reliable, content-independent anchor, so image boundaries never have to be
-hard-coded per SoC.
+Real footers always end either on a 4 KiB boundary (per-image footers inside a
+packed partition) or exactly at the signed payload end (the partition-level
+footer). That, plus a non-zero key tag and digest, filters out look-alike data.
+
+The partition-level footer is preceded by a 0x100-byte signer-info block that
+starts with ``SignerVer0N``; on some partitions (``sboot.bin``, ``fld.bin``) a
+0x20-byte ``EVT00\\nSM-xxxx`` model prefix comes before it.
 """
 from __future__ import annotations
 
 import re
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional
 
 FOOTER_SIZE = 0x210
-#: Matches the footer header: version=0x0a, const=0x04, key_flag in 0..3, a
-#: 4-byte key tag, then 16 reserved zero bytes.
+BLOCK = 0x1000
+#: Footer header anchor: version 1..0x3f, const 0x04, key_flag 0..3, 4-byte key tag,
+#: then 20 reserved zero bytes.
 FOOTER_RE = re.compile(
-    rb"\x0a\x00\x00\x00\x04\x00\x00\x00[\x00-\x03]\x00\x00\x00.{4}\x00{20}", re.S
+    rb"[\x01-\x3f]\x00\x00\x00\x04\x00\x00\x00[\x00-\x03]\x00\x00\x00.{4}\x00{20}", re.S
 )
 
 
@@ -60,11 +66,29 @@ class Footer:
         }
 
 
+def is_valid_footer(data: bytes, offset: int, payload_end: Optional[int] = None) -> bool:
+    """Structural sanity check for a footer candidate at ``offset``."""
+    end = offset + FOOTER_SIZE
+    if end > len(data):
+        return False
+    if data[offset + 12:offset + 16] == b"\0\0\0\0":
+        return False  # key tag never zero
+    if data[offset + 0x24:offset + 0x54].count(0) == 48:
+        return False  # digest never zero
+    if payload_end is not None and end == payload_end:
+        return True
+    if end % BLOCK == 0:
+        return True
+    # partition-level footer: always directly preceded by the SignerVer info block
+    return offset >= 0x100 and data[offset - 0x100:offset - 0x100 + 9] == b"SignerVer"
+
+
 def find_footers(data: bytes, end: Optional[int] = None) -> List[int]:
-    """Return the file offsets of every secure-boot footer in ``data[:end]``."""
+    """Return the file offsets of every plausible secure-boot footer in ``data[:end]``."""
     if end is None:
         end = len(data)
-    return [m.start() for m in FOOTER_RE.finditer(data, 0, end)]
+    return [m.start() for m in FOOTER_RE.finditer(data, 0, end)
+            if is_valid_footer(data, m.start(), end)]
 
 
 def _cstr(b: bytes) -> str:
@@ -73,10 +97,14 @@ def _cstr(b: bytes) -> str:
 
 @dataclass
 class SignerBlock:
-    """The 0x120-byte Samsung signer-info block that precedes the partition-level
-    footer on a packed ``sboot.bin``. Absent on a bare single-stage image."""
+    """Samsung signer-info block that precedes the partition-level footer.
+
+    ``offset`` is the block start (including the optional 0x20-byte model prefix),
+    ``info_offset`` is where ``SignerVerNN`` begins.
+    """
 
     offset: int
+    info_offset: int
     evt_model: str
     signer_ver: str
     build_id: str
@@ -88,25 +116,45 @@ class SignerBlock:
     footer: Optional[Footer] = None
 
     @classmethod
+    def find(cls, data: bytes, footer_offset: int) -> Optional["SignerBlock"]:
+        """Locate and parse the signer block that ends at ``footer_offset``."""
+        lo = max(0, footer_offset - 0x140)
+        sv = data.rfind(b"SignerVer", lo, footer_offset)
+        if sv == -1 or footer_offset - sv != 0x100:
+            return None
+        prefix = data[sv - 0x20:sv] if sv >= 0x20 else b""
+        # optional 0x20-byte model/EVT prefix: "EVT00\nSM-A356E" or "SM-S901B\nEVT01\n", text
+        # in the first 0x1c bytes; the last u32 may hold the offset of the SignerVer block
+        text = prefix[:0x1C]
+        has_prefix = bool(text.strip(b"\0")) and (b"EVT" in text or text.startswith(b"SM-")) \
+            and all(c == 0x0A or 0x20 <= c < 0x7F or c == 0 for c in text)
+        b = data[sv:sv + 0x100]
+        return cls(
+            offset=sv - 0x20 if has_prefix else sv,
+            info_offset=sv,
+            evt_model=" ".join(_cstr(text).split()) if has_prefix else "",
+            signer_ver=_cstr(b[0x00:0x10]),
+            build_id=_cstr(b[0x10:0x20]),
+            sw_version=_cstr(b[0x20:0x40]),
+            date=_cstr(b[0x40:0x50]),
+            project=_cstr(b[0x50:0x70]),
+            signer_key=_cstr(b[0x70:0x80]),
+            filename=_cstr(b[0x9C:0xB0]),
+        )
+
+    # kept for backwards compatibility with the 1.0 API
+    @classmethod
     def parse(cls, data: bytes, offset: int) -> Optional["SignerBlock"]:
         blk = data[offset:offset + 0x120]
-        if b"SignerVer" not in blk:
+        sv = blk.find(b"SignerVer")
+        if sv == -1:
             return None
-        return cls(
-            offset=offset,
-            evt_model=_cstr(blk[0:0x20]).replace("\n", " "),
-            signer_ver=_cstr(blk[0x20:0x30]),
-            build_id=_cstr(blk[0x30:0x40]),
-            sw_version=_cstr(blk[0x40:0x60]),
-            date=_cstr(blk[0x60:0x70]),
-            project=_cstr(blk[0x70:0x90]),
-            signer_key=_cstr(blk[0x90:0xA0]),
-            filename=_cstr(blk[0xBC:0xD0]),
-        )
+        return cls.find(data, offset + sv + 0x100)
 
     def to_dict(self) -> dict:
         d = {
             "offset": self.offset,
+            "info_offset": self.info_offset,
             "evt_model": self.evt_model,
             "signer_ver": self.signer_ver,
             "build_id": self.build_id,

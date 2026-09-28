@@ -18,11 +18,11 @@ from exynos_sboot.footer import FOOTER_SIZE  # noqa: E402
 BLK = 0x1000
 
 
-def footer(key_flag: int, tag: bytes) -> bytes:
+def footer(key_flag: int, tag: bytes, version: int = 0x0A) -> bytes:
     f = bytearray(FOOTER_SIZE)
-    struct.pack_into("<III", f, 0, 0x0A, 0x04, key_flag)
+    struct.pack_into("<III", f, 0, version, 0x04, key_flag)
     f[12:16] = tag
-    f[0x24:0x54] = bytes(range(48))
+    f[0x24:0x54] = bytes(range(1, 49))
     # a signature with a couple of "mangled" high bytes
     f[0x68:0x6C] = b"\xc2\x80\xc3\xbf"
     return bytes(f)
@@ -57,6 +57,22 @@ def build_image() -> bytes:
     # stage 3: bootloader-like
     bl = pad(b"\x44\x0a\x00\x94S-BOOT # \0Odin protocol version error!\0", 4 * BLK - FOOTER_SIZE)
     out += bl + footer(1, b"\xe8\x26\xf8\x9e")
+
+    # stage 4: EL3-monitor-like: header + load descriptor + build string, encrypted body
+    # from +0x580 up to the image size, then a plaintext trailer table in the same slot
+    el3_size = 3 * BLK
+    el3 = bytearray(el3_size)
+    struct.pack_into("<III", el3, 0, el3_size, 0x37C, 0x7600000)
+    el3[0x20:0x24] = b"\xf4\x03\x00\xaa"  # mov x20, x0
+    build = b"Built : 00:00:00, Jan  1 2026\0v2.6(release):t\0"
+    el3[0x210:0x210 + len(build)] = build
+    struct.pack_into("<5I", el3, 0x37C, 0x10000, 0xBFF80000, 0xBFF80000,
+                     0xBFF80580, 0xBFF80000 + el3_size)
+    el3[0x37C + 0x14:0x37C + 0x34] = bytes(range(32))
+    struct.pack_into("<I", el3, 0x37C + 0x34, 0xBFF80210)
+    el3[0x580:el3_size] = os.urandom(el3_size - 0x580)
+    trailer = struct.pack("<QQ", 1, 0xBFF8D698)
+    out += pad(bytes(el3) + trailer, 4 * BLK - FOOTER_SIZE) + footer(0, b"\x0c\x78\x9d\x9d")
 
     # trailing slot: SMAP magic, no own footer
     out += pad(struct.pack("<I", 0xDB9C5A1D) + b"\0" * 28 + b"\x01\x00\x00\x00", 2 * BLK)
@@ -101,13 +117,13 @@ def image_path(tmp_path):
 
 def test_find_footers_counts(image_path):
     data = open(image_path, "rb").read()
-    assert len(find_footers(data)) == 5  # 4 stages + partition-level
+    assert len(find_footers(data)) == 6  # 5 stages + partition-level
 
 
 def test_analyze_layout(image_path):
     layout = analyze(image_path)
     names = [i.name for i in layout.images]
-    assert names == ["epbl", "bl2", "dpm", "bootloader", "smap"]
+    assert names == ["epbl", "bl2", "dpm", "bootloader", "el3_mon", "smap"]
     assert layout.signer is not None and layout.signer.evt_model == "EVT00 SM-TEST"
     assert layout.avb is not None and layout.avb.vbmeta_release == "avbtool 1.2.0"
     # gap after BL2 is skipped: dpm starts on the first non-zero block
@@ -121,19 +137,43 @@ def test_analyze_layout(image_path):
     assert layout.images[1].footer.key_flag == 1
 
 
+def test_el3_mon_descriptor(image_path):
+    layout = analyze(image_path)
+    el3 = [i for i in layout.images if i.name == "el3_mon"][0]
+    assert el3.extras["header"] == {"image_size": 3 * BLK, "descriptor_offset": 0x37C,
+                                    "tag": "0x7600000"}
+    # the encrypted range comes from the descriptor, not from block entropy
+    assert el3.encrypted_range == [el3.start + 0x580, el3.start + 3 * BLK]
+    load = el3.extras["load"]
+    assert load["base"] == "0xbff80000" and load["entry"] == "0xbff80000"
+    assert load["encrypted_start"] == "0xbff80580"
+    assert load["digest"] == bytes(range(32)).hex()
+    assert load["build_string_addr"] == "0xbff80210"
+    assert el3.extras["build"] == ["Built : 00:00:00, Jan  1 2026", "v2.6(release):t"]
+    tr = el3.extras["trailer"]
+    # end is trimmed to the last non-zero byte (the high half of the pointer is zero)
+    assert tr["offset"] == el3.start + 3 * BLK and tr["end"] == tr["offset"] + 12
+
+
 def test_extract_writes_expected_files(image_path, tmp_path):
     out = tmp_path / "out"
     extract(image_path, str(out), demangle_sig=True)
     files = {p.name for p in out.iterdir()}
-    for n in ("epbl.bin", "bl2.bin", "dpm.bin", "bootloader.bin", "smap.bin",
-              "epbl.sig", "bl2.sig", "bl2_ect.bin", "bl2_acpm_fw.bin",
+    for n in ("epbl.bin", "bl2.bin", "dpm.bin", "bootloader.bin", "el3_mon.bin", "smap.bin",
+              "epbl.sig", "bl2.sig", "el3_mon.sig", "bl2_ect.bin", "bl2_acpm_fw.bin",
               "sboot_signature.bin", "vbmeta_sboot.bin", "layout.json", "epbl.sig.raw"):
         assert n in files, n
-    # footer is stripped by default
+    # footer and trailing zero padding are stripped by default
     data = open(image_path, "rb").read()
     epbl = (out / "epbl.bin").read_bytes()
-    assert len(epbl) == 2 * BLK - FOOTER_SIZE
+    # trimmed to the last non-zero byte, with a 0x40-byte floor so tiny images keep a header
+    assert len(epbl) == max(len(data[:2 * BLK - FOOTER_SIZE].rstrip(b"\0")), 0x40)
     assert epbl == data[:len(epbl)]
+    # --no-trim gives the exact signed payload
+    out2 = tmp_path / "out2"
+    extract(image_path, str(out2), trim=False)
+    epbl2 = (out2 / "epbl.bin").read_bytes()
+    assert len(epbl2) == 2 * BLK - FOOTER_SIZE and epbl2 == data[:len(epbl2)]
     # ECT carved with header size
     assert (out / "bl2_ect.bin").read_bytes()[:8] == b"PARA0012"
     assert len((out / "bl2_ect.bin").read_bytes()) == 0x40
@@ -157,3 +197,144 @@ def test_rejects_non_sboot(tmp_path):
     p.write_bytes(os.urandom(0x4000))
     with pytest.raises(ValueError):
         analyze(str(p))
+
+
+def build_partition(name: bytes, body: bytes, version: int, evt_prefix: bool,
+                    per_image_footer: bool, avb: bool) -> bytes:
+    """A stand-alone BL-tar partition: image [+ footer] + signer info + footer [+ AVB]."""
+    out = bytearray()
+    if per_image_footer:
+        out += pad(body, 2 * BLK - FOOTER_SIZE) + footer(1, b"\xe8\x26\xf8\x9e", version)
+    else:
+        out += body  # unaligned, like uh.bin
+    if evt_prefix:
+        out += pad(b"EVT00\nSM-TEST", 0x20)
+    info = bytearray(0x100)
+    info[0x00:0x10] = pad(b"SignerVer03", 0x10)
+    info[0x10:0x20] = pad(b"123456789R", 0x10)
+    info[0x20:0x40] = pad(b"TESTXXU1AAA1", 0x20)
+    info[0x40:0x50] = pad(b"20260101000000", 0x10)
+    info[0x50:0x70] = pad(b"SM-TEST_PROJ", 0x20)
+    info[0x70:0x80] = pad(b"SRPKEY", 0x10)
+    info[0x9C:0xB0] = pad(name, 0x14)
+    out += bytes(info) + footer(1, b"\xe8\x26\xf8\x9e", version)
+    payload = len(out)
+    if avb:
+        out += b"\0" * ((-len(out)) % BLK)
+        vb_off = len(out)
+        vb = bytearray(0x100)
+        vb[0:4] = b"AVB0"
+        out += bytes(vb)
+        out += b"\0" * (BLK - 64 - len(vb))
+        avbf = bytearray(64)
+        avbf[0:4] = b"AVBf"
+        struct.pack_into(">IIQQQ", avbf, 4, 1, 0, payload, vb_off, len(vb))
+        out += bytes(avbf)
+    return bytes(out)
+
+
+def test_harx_style_partition_v0b(tmp_path):
+    """harx.bin layout: per-image footer, signer info without EVT prefix, footer 0x0b, AVB."""
+    body = b"\x08\x00\x00\x14" + b"\x1f\x20\x03\xd5" * 3 + b"Exynos_H-Arx\0"
+    p = tmp_path / "harx.bin"
+    p.write_bytes(build_partition(b"harx.bin", body, 0x0B, False, True, True))
+    layout = analyze(str(p))
+    assert [i.name for i in layout.images] == ["harx"]
+    img = layout.images[0]
+    assert img.footer is not None and img.footer.version == 0x0B
+    assert img.data_end == 2 * BLK - FOOTER_SIZE
+    assert layout.signer is not None
+    assert layout.signer.evt_model == "" and layout.signer.filename == "harx.bin"
+    assert layout.signer.offset == 2 * BLK  # no EVT prefix: block starts at SignerVer
+    assert layout.signer.footer.version == 0x0B
+    assert layout.avb is not None
+
+
+def test_uh_style_partition_no_image_footer(tmp_path):
+    """uh.bin layout: unaligned body, no per-image footer, signer + footer, no AVB."""
+    body = b"GREENTEA" + os.urandom(0x1234)
+    p = tmp_path / "uh.bin"
+    p.write_bytes(build_partition(b"uh.bin", body, 0x0B, False, False, False))
+    layout = analyze(str(p))
+    assert len(layout.images) == 1
+    img = layout.images[0]
+    assert img.name == "uh" and img.footer is None
+    assert img.start == 0 and img.data_end == len(body)
+    assert layout.signer is not None and layout.signer.offset == len(body)
+
+
+def test_single_image_named_after_file(tmp_path):
+    """An unclassifiable stand-alone partition takes its name from the file."""
+    body = os.urandom(0x800)
+    p = tmp_path / "tzar.img"
+    p.write_bytes(build_partition(b"tzar.img", body, 0x0B, True, True, False))
+    layout = analyze(str(p))
+    assert [i.name for i in layout.images] == ["tzar"]
+    assert layout.signer.evt_model == "EVT00 SM-TEST"
+
+
+def test_bl1_epbl_slot_is_carved(tmp_path):
+    """Exynos 9820 style first slot: BL1 code, then an EPBL header on a 4 KiB boundary."""
+    bl1 = pad(b"\x18\x00\x00\x00\x05\x18\x35\xde" + b"\0" * 8 + b"\x02\x00\x00\x14Pass: Loading EPBL\0EPBL RX Done\0", BLK)
+    epbl = b"\x98\x00\x00\x00fvj%daeh\0\0\0\0" + b"\x04\x00\x00\x14" + b"\0" * 12 + os.urandom(0x800)
+    body = bl1 + pad(epbl, BLK - FOOTER_SIZE)  # two-block slot: BL1 block + EPBL block
+    p = tmp_path / "sboot.bin"
+    p.write_bytes(build_partition(b"sboot.bin", body, 0x0A, False, True, True))
+    layout = analyze(str(p))
+    # stand-alone file: display name is the file stem, the classified kind is kept alongside
+    assert layout.images[0].name == "sboot"
+    assert layout.images[0].extras["kind"] == "bl1_epbl"
+    out = tmp_path / "out"
+    extract(str(p), str(out))
+    files = {q.name for q in out.iterdir()}
+    assert {"sboot.bin", "bl1.bin", "epbl.bin"} <= files
+    assert (out / "epbl.bin").read_bytes()[:12] == b"\x98\x00\x00\x00fvj%daeh"
+    assert (out / "bl1.bin").read_bytes().startswith(b"\x18\x00\x00\x00")
+
+
+def test_epbl_header_magic(tmp_path):
+    body = b"\x98\x00\x00\x009vsTdaeh\0\0\0\0" + b"\x04\x00\x00\x14" + os.urandom(0x400)
+    p = tmp_path / "x.bin"
+    p.write_bytes(build_partition(b"x.bin", body, 0x0B, False, True, False) + b"")
+    # stand-alone file keeps the file name, but the description comes from the EPBL rule
+    layout = analyze(str(p))
+    assert layout.images[0].name == "x" and "EPBL" in layout.images[0].description
+
+
+def test_bien_wrapper_is_parsed(tmp_path):
+    """tzsw.img style: 16 zero bytes, BiEn header, opaque material, timestamp, ciphertext at +0x1000."""
+    total = 0x1800  # header page + 0x800 of ciphertext; fits the helper's two-block slot
+    body = bytearray(total)
+    body[0x10:0x14] = b"BiEn"
+    struct.pack_into("<I", body, 0x14, 0x20190919)
+    body[0x18:0x20] = b"teegris\0"
+    struct.pack_into("<7I", body, 0x20, 1, 0x2666, 0x1000, total, total - 0x1000, total - 0x1000 - 4, 4)
+    body[0x40:0x90] = os.urandom(0x50)
+    body[0x90:0x90 + 26] = b"2020-01-29 10:02:36.407744"
+    body[0x1000:total] = os.urandom(total - 0x1000)
+    p = tmp_path / "tzsw.img"
+    p.write_bytes(build_partition(b"tzsw.img", bytes(body), 0x0B, False, True, True))
+    layout = analyze(str(p))
+    img = layout.images[0]
+    assert img.name == "tzsw" and img.extras["kind"] == "teegris"
+    b = img.extras["bien"]
+    assert b["name"] == "teegris" and b["format_tag"] == "0x20190919"
+    assert b["total_size"] == total and b["ciphertext_size"] == total - 0x1000 and b["pad"] == 4
+    assert b["build_timestamp"] == "2020-01-29 10:02:36.407744"
+    assert img.encrypted_range == [0x1000, total]
+    assert img.content_end == total
+
+
+def test_footer_lookalikes_are_rejected():
+    # header with zero key tag and zero digest (seen inside fld.bin data)
+    junk = bytearray(0x3000)
+    struct.pack_into("<II", junk, 0x6E0, 0x0B, 0x04)
+    assert find_footers(bytes(junk)) == []
+    # a real-looking footer that does not end on a 4 KiB boundary and has no signer block
+    junk2 = bytearray(0x3000)
+    junk2[0x100:0x100 + FOOTER_SIZE] = footer(0, b"\x0c\x78\x9d\x9d", 0x0B)
+    assert find_footers(bytes(junk2)) == []
+    # the same footer ending on a block boundary is accepted
+    junk3 = bytearray(0x3000)
+    junk3[0x2000 - FOOTER_SIZE:0x2000] = footer(0, b"\x0c\x78\x9d\x9d", 0x0B)
+    assert find_footers(bytes(junk3)) == [0x2000 - FOOTER_SIZE]

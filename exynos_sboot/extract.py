@@ -56,12 +56,15 @@ class Image:
     end: int  # exclusive; includes the footer if the image has one
     description: str
     footer: Optional[Footer] = None
-    data_end: int = 0  # exclusive end of the payload (footer stripped)
+    data_end: int = 0  # exclusive end of the signed payload (footer stripped)
+    content_end: int = 0  # exclusive end of the last non-zero byte (zero padding stripped)
     encrypted_range: Optional[List[int]] = None
     extras: dict = field(default_factory=dict)
 
-    def payload(self, data: bytes, keep_footer: bool = False) -> bytes:
-        return data[self.start:self.end if keep_footer else self.data_end]
+    def payload(self, data: bytes, keep_footer: bool = False, trim: bool = True) -> bytes:
+        if keep_footer:
+            return data[self.start:self.end]
+        return data[self.start:self.content_end if trim else self.data_end]
 
     def to_dict(self) -> dict:
         d = {
@@ -69,7 +72,9 @@ class Image:
             "start": self.start,
             "end": self.end,
             "data_end": self.data_end,
+            "content_end": self.content_end,
             "size": self.data_end - self.start,
+            "content_size": self.content_end - self.start,
             "slot_size": self.end - self.start,
             "description": self.description,
             "footer": self.footer.to_dict() if self.footer else None,
@@ -100,14 +105,137 @@ class Layout:
         }
 
 
+def _cstr(data: bytes, off: int, limit: int = 0x100) -> str:
+    end = data.find(b"\0", off, off + limit)
+    if end == -1:
+        end = off + limit
+    return data[off:end].decode("ascii", "replace")
+
+
+def _parse_el3_mon(data: bytes, img: Image) -> None:
+    """Parse the EL3 monitor's own header and its load descriptor.
+
+    Layout of the image (Exynos 1380 reference, TF-A based):
+      +0x00  u32  size of the loaded image (header + plaintext head + ciphertext)
+      +0x04  u32  offset of the load descriptor inside the image
+      +0x08  u32  unknown tag (0x7600000 on the reference device)
+      +0x20       plaintext TF-A ``bl31_entrypoint`` and a few helpers, build string at +0x210
+      descriptor:
+        +0x00  u32   version (0x10000)
+        +0x04  u32   link/load base            (0xbff80000)
+        +0x08  u32   entry                     (== base)
+        +0x0c  u32   start of the encrypted body (base + 0x580)
+        +0x10  u32   end of the image           (base + size)
+        +0x14  32 B  expected digest of the decrypted body
+        +0x34  u32   address of the build string
+    Everything from the encrypted-body start up to the image end is AES ciphertext
+    decrypted in place by EPBL before the entry point is taken. Anything stored in
+    the flash slot *after* the image size (a small pointer/string table on the
+    reference device) is plaintext and is not part of the loaded image: the entry
+    code zeroes that address range as .bss.
+    """
+    size = img.data_end - img.start
+    if size < 0x40:
+        return
+    image_size, desc_off, tag = struct.unpack_from("<III", data, img.start)
+    img.extras["header"] = {"image_size": image_size, "descriptor_offset": desc_off,
+                            "tag": "0x%x" % tag}
+    if not (0x20 <= desc_off <= image_size - 0x38 <= size - 0x38):
+        return
+    d = img.start + desc_off
+    version, base, entry, enc_start, end = struct.unpack_from("<5I", data, d)
+    digest = data[d + 0x14:d + 0x34]
+    build_ptr = struct.unpack_from("<I", data, d + 0x34)[0]
+
+    # Older descriptors (Exynos 9820) store the base with a different high nibble than the
+    # entry/end (0x0ff80000 vs 0xbff80000), so compare offsets on the low 28 bits only.
+    def rel(addr: int) -> int:
+        return (addr - base) & 0x0FFFFFFF
+
+    enc_rel, end_rel = rel(enc_start), rel(end)
+    if not (0x20 <= enc_rel < end_rel <= size):
+        return
+    if end_rel != image_size:
+        img.extras.setdefault("notes", []).append(
+            "descriptor end (0x%x) differs from header image_size (0x%x); using descriptor"
+            % (end_rel, image_size))
+        image_size = end_rel
+    img.encrypted_range = [img.start + enc_rel, img.start + end_rel]
+    load = {
+        "version": "0x%x" % version,
+        "base": "0x%x" % base,
+        # the address to load the image at in a disassembler (entry-derived, so it is
+        # right even when the descriptor's base field carries a different high nibble)
+        "ida_base": "0x%x" % (entry - rel(entry)),
+        "entry": "0x%x" % entry,
+        "encrypted_start": "0x%x" % enc_start,
+        "encrypted_end": "0x%x" % end,
+        "digest": digest.hex(),
+    }
+    if rel(build_ptr) < enc_rel:
+        load["build_string_addr"] = "0x%x" % build_ptr
+        b = img.start + rel(build_ptr)
+        first = _cstr(data, b)
+        second = _cstr(data, b + len(first) + 1)
+        img.extras["build"] = [s for s in (first, second) if s]
+    img.extras["load"] = load
+    # plaintext data stored after the loaded image inside the same slot
+    tail = data[img.start + image_size:img.data_end]
+    tail_end = len(tail.rstrip(b"\0"))
+    if tail_end:
+        img.extras["trailer"] = {
+            "offset": img.start + image_size,
+            "end": img.start + image_size + tail_end,
+            "desc": "plaintext table after the loaded image (not covered by the encryption)",
+        }
+
+
+def _parse_bien(data: bytes, img: Image) -> None:
+    """Parse the ``BiEn`` encryption wrapper used for TEEGRIS (tzsw.img) since Exynos 990.
+
+    Layout (all little-endian, header page is plaintext, ciphertext follows at +0x1000)::
+
+      +0x10  "BiEn"           magic
+      +0x14  u32 0x20190919   format tag (a date: 2019-09-19)
+      +0x18  char[8]          image name ("teegris")
+      +0x20  u32 1            version
+      +0x24  u32              SoC id (8835 = S5E8835 / Exynos 1380, 9830 = Exynos 990, 9925 = Exynos 2200)
+      +0x28  u32 0x1000       header size = ciphertext offset
+      +0x2c  u32              total image size
+      +0x30  u32              ciphertext size (= total - 0x1000)
+      +0x34  u32              plaintext size (= ciphertext size - pad)
+      +0x38  u32              pad (4 or 8)
+      +0x40  80 bytes         key/IV/digest material (opaque)
+      +0x90  char[26]         build timestamp "YYYY-MM-DD HH:MM:SS.ffffff"
+    """
+    s = img.start
+    if data[s + 0x10:s + 0x14] != b"BiEn" or img.data_end - s < 0x100:
+        return
+    fmt, = struct.unpack_from("<I", data, s + 0x14)
+    name = data[s + 0x18:s + 0x20].split(b"\0")[0].decode("latin-1")
+    ver, soc_id, hdr, total, enc, plain, pad = struct.unpack_from("<7I", data, s + 0x20)
+    if not (hdr and hdr <= total <= img.data_end - s and enc == total - hdr):
+        return
+    ts = data[s + 0x90:s + 0xAA].split(b"\0")[0].decode("latin-1")
+    img.extras["bien"] = {
+        "format_tag": "0x%x" % fmt, "name": name, "version": ver, "soc_id": soc_id,
+        "header_size": hdr, "total_size": total, "ciphertext_size": enc,
+        "plaintext_size": plain, "pad": pad, "material": data[s + 0x40:s + 0x90].hex(),
+        "build_timestamp": ts,
+    }
+    img.encrypted_range = [s + hdr, s + total]
+    img.content_end = s + total
+
+
 def _mark_encrypted(data: bytes, img: Image) -> None:
     """Flag high-entropy (likely encrypted) sub-ranges of self-decrypting stages."""
     if img.name not in ("epbl", "el3_mon"):
         return
-    hi = [o for o in range(img.start, img.data_end, BLOCK)
-          if _entropy(data[o:o + BLOCK]) > 7.9]
-    if hi:
-        img.encrypted_range = [hi[0], hi[-1] + BLOCK]
+    if img.encrypted_range is None:
+        hi = [o for o in range(img.start, img.data_end, BLOCK)
+              if _entropy(data[o:o + BLOCK]) > 7.9]
+        if hi:
+            img.encrypted_range = [hi[0], hi[-1] + BLOCK]
     if img.name == "epbl":
         # Exact range from EPBL's own self-decrypt block (the routine called first thing from the
         # cold-boot entry, at +0x158 in the plaintext head). Layout of the block:
@@ -146,19 +274,21 @@ def analyze(path: str) -> Layout:
     footers = find_footers(data, payload_end)
     if not footers:
         raise ValueError(
-            "no Samsung secure-boot footers found - is this really an Exynos sboot image?"
+            "no Samsung secure-boot footers found - not a signed Exynos image "
+            "(ssp.img-style containers use a different format)"
         )
 
-    # Partition-level signer block + footer (packed sboot.bin only).
+    # Partition-level signer block + footer: the last footer ends exactly at the
+    # payload end and is preceded by a SignerVer info block.
     last = footers[-1]
     signer = None
     if last + FOOTER_SIZE == payload_end:
-        signer = SignerBlock.parse(data, last - 0x120)
+        signer = SignerBlock.find(data, last)
     if signer:
         signer.footer = Footer.parse(data, last)
         layout.signer = signer
         image_footers = footers[:-1]
-        last_end = last - 0x120
+        last_end = signer.offset
     else:
         image_footers = footers
         last_end = payload_end
@@ -176,32 +306,55 @@ def analyze(path: str) -> Layout:
         if start < last_end:
             regions.append((start, last_end, None))
 
+    stem = os.path.splitext(os.path.basename(path))[0]
     for index, (start, end, fo) in enumerate(regions):
         name, desc = classify.classify(data, start, end, index)
+        kind = name  # what the content is; the display name may differ for stand-alone files
+        if len(regions) == 1 and stem:
+            # a stand-alone partition file (harx.bin, ldfw.img, ...): the file name is
+            # authoritative, the content rule only supplies the description
+            desc = desc or "stand-alone signed partition image"
+            name = stem
+        elif not name:
+            name, desc = classify.fallback_name(index, stem, single=False)
+        elif stem and stem != "sboot" and len(regions) > 1 and name != stem:
+            # a multi-image stand-alone partition (fld.bin on Exynos 2200): keep the file
+            # identity in the name so outputs from different partitions do not collide
+            name = "%s_%s" % (stem, name)
         data_end = fo if fo is not None else end
         img = Image(name=name, start=start, end=end, description=desc, data_end=data_end)
+        if kind:
+            img.extras["kind"] = kind
         if fo is not None:
             img.footer = Footer.parse(data, fo)
         else:
             img.extras["note"] = "no own footer - covered by the partition-level signature"
+        if name == "el3_mon":
+            _parse_el3_mon(data, img)
         _mark_encrypted(data, img)
-        if name == "el3_mon" and data_end - start >= 12:
-            w = struct.unpack_from("<III", data, start)
-            img.extras["header"] = {"plain_size": w[0], "field1": w[1], "tag": "0x%x" % w[2]}
         if name == "dpm" and data_end - start >= 8:
             # trim the payload to the FDT's own totalsize (big-endian u32 at +4)
             fdt_size = struct.unpack_from(">I", data, start + 4)[0]
             if 0 < fdt_size <= data_end - start:
                 img.data_end = start + fdt_size
                 img.extras["fdt_size"] = fdt_size
+        # real content ends at the last non-zero byte; the rest of the slot is padding
+        stripped = len(data[start:img.data_end].rstrip(b"\0"))
+        img.content_end = start + max(stripped, min(0x40, img.data_end - start))
+        _parse_bien(data, img)  # may refine content_end / encrypted_range from its header
         layout.images.append(img)
 
     return layout
 
 
 def extract(path: str, outdir: str, keep_footer: bool = False,
-            sub_images: bool = True, demangle_sig: bool = False) -> Layout:
-    """Analyze ``path`` and write every image (and optional extras) to ``outdir``."""
+            sub_images: bool = True, demangle_sig: bool = False, trim: bool = True) -> Layout:
+    """Analyze ``path`` and write every image (and optional extras) to ``outdir``.
+
+    ``trim`` (default) drops the zero padding between the last non-zero byte and the
+    footer, so a 2 MiB partition slot holding a 13 KiB plug-in yields a 13 KiB file.
+    Pass ``trim=False`` for the exact signed payload.
+    """
     from .footer import demangle_signature
 
     layout = analyze(path)
@@ -220,27 +373,38 @@ def extract(path: str, outdir: str, keep_footer: bool = False,
             "sha256": hashlib.sha256(blob).hexdigest(), "desc": desc,
         })
 
+    stem = os.path.splitext(os.path.basename(path))[0]
     if layout.avb:
         a = layout.avb
-        _write("vbmeta_sboot.bin", data[a.vbmeta_offset:a.vbmeta_offset + a.vbmeta_size],
-               a.vbmeta_offset, "embedded AVB vbmeta for the sboot partition")
+        _write("vbmeta_%s.bin" % stem, data[a.vbmeta_offset:a.vbmeta_offset + a.vbmeta_size],
+               a.vbmeta_offset, "embedded AVB vbmeta for the %s partition" % stem)
     if layout.signer:
         s = layout.signer
-        _write("sboot_signature.bin", data[s.offset:layout.avb.original_image_size if layout.avb else layout.size],
+        _write("%s_signature.bin" % stem,
+               data[s.offset:layout.avb.original_image_size if layout.avb else layout.size],
                s.offset, "Samsung signer block + partition-level secure-boot footer")
 
     for img in layout.images:
-        _write(img.name + ".bin", img.payload(data, keep_footer), img.start, img.description)
+        _write(img.name + ".bin", img.payload(data, keep_footer, trim), img.start, img.description)
         if img.footer is not None:
             with open(os.path.join(outdir, img.name + ".sig"), "wb") as fh:
                 fh.write(data[img.footer.offset:img.footer.offset + FOOTER_SIZE])
             if demangle_sig:
                 _write(img.name + ".sig.raw", demangle_signature(data, img.footer.offset),
                        img.footer.offset + 0x68, "de-mangled raw signature bytes")
-        if sub_images and img.name == "bl2":
+        kind = img.extras.get("kind", img.name)
+        if sub_images and kind == "bl2":
             for sname, soff, sblob, sdesc in classify.carve_bl2_subimages(
                     data[img.start:img.data_end], img.start):
                 _write(sname, sblob, soff, sdesc)
+        if sub_images and kind == "bl1_epbl":
+            body = data[img.start:img.content_end]
+            e = classify.find_epbl_in_slot(body)
+            if e > 0:
+                _write("bl1.bin", body[:e].rstrip(b"\0") or body[:e], img.start,
+                       "BL1 first loader (loads/receives EPBL), carved from the first slot")
+                _write("epbl.bin", body[e:], img.start + e,
+                       "EPBL carved from the first slot (encrypted body after the self-decrypt block)")
 
     with open(os.path.join(outdir, "layout.json"), "w") as f:
         json.dump(manifest, f, indent=2)

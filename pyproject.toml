@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "exynos-sboot"
-version = "1.0.0"
-description = "Extract and map Samsung Exynos sboot.bin secure-boot images (EPBL, BL2, EL3 monitor, S-Boot, ...)"
+version = "1.1.0"
+description = "Extract and map Samsung Exynos secure-boot images: sboot.bin stages (EPBL, BL2, EL3 monitor, S-Boot, ...) and the other BL partitions (harx, ldfw, tzsw, keystorage, ...)"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }

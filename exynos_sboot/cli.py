@@ -19,12 +19,16 @@ def _print_layout(layout) -> None:
         s = layout.signer
         print("Signer: %s %s build %s %s %s %s key %s"
               % (s.evt_model, s.signer_ver, s.build_id, s.sw_version, s.date, s.project, s.signer_key))
-    print("\n%-12s %-11s %-9s %-10s %s" % ("range", "name", "size", "key", "notes"))
+    print("\n%-19s %-11s %-9s %-9s %-10s %s" % ("range", "name", "signed", "content", "key", "notes"))
     for img in layout.images:
         enc = "enc 0x%x-0x%x" % tuple(img.encrypted_range) if img.encrypted_range else ""
+        load = img.extras.get("load")
+        if load:
+            enc += " @%s" % load.get("ida_base", load["base"])
         key = img.footer.key_tag if img.footer else "-"
-        print("0x%07x-0x%07x %-11s 0x%-7x %-10s %s"
-              % (img.start, img.end, img.name, img.data_end - img.start, key, enc))
+        print("0x%07x-0x%07x %-11s 0x%-7x 0x%-7x %-10s %s"
+              % (img.start, img.end, img.name, img.data_end - img.start,
+                 img.content_end - img.start, key, enc))
     for n in layout.notes:
         print("note:", n)
 
@@ -46,6 +50,8 @@ def main(argv=None) -> int:
                     help="do not carve ECT/ACPM out of BL2")
     ap.add_argument("--demangle-sig", action="store_true",
                     help="also write de-mangled raw signature bytes (NAME.sig.raw)")
+    ap.add_argument("--no-trim", action="store_true",
+                    help="keep the zero padding after the content (write the exact signed payload)")
     ap.add_argument("-V", "--version", action="version", version="%(prog)s " + __version__)
     args = ap.parse_args(argv)
 
@@ -56,7 +62,8 @@ def main(argv=None) -> int:
             import os
             outdir = args.outdir or (os.path.splitext(os.path.basename(args.sboot))[0] + "_extracted")
             layout = extract(args.sboot, outdir, keep_footer=args.keep_footer,
-                             sub_images=not args.no_sub, demangle_sig=args.demangle_sig)
+                             sub_images=not args.no_sub, demangle_sig=args.demangle_sig,
+                             trim=not args.no_trim)
     except (ValueError, OSError) as e:
         print("error:", e, file=sys.stderr)
         return 2

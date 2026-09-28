@@ -1,0 +1,384 @@
+{
+ "build": "A356EXXSBDZH1",
+ "soc": "Exynos 1380 (S5E8835)",
+ "partitions": {
+  "dtp.bin": {
+   "size": 2097152,
+   "sha256_full": "aa23137cece06109b4f6484ee9b7df87219e0a95cb1a331e3aeb01fb6f191c62",
+   "sha256_minus_0x310": "7d602180d406fd0ac2a26ba3a0a74665e3e357b66d20d2d50f0ec85df4a3a79e"
+  },
+  "fld.bin": {
+   "size": 4194304,
+   "sha256_full": "c9a0ddbeac519ca3192b2ee655207f61d6ce27badec6bae5fdb2546457092ad8",
+   "sha256_minus_0x310": "b34e2b95a00313fca1a937da5cf196d7d2e8a7c6be5b465fa6091f2cb51751eb"
+  },
+  "harx.bin": {
+   "size": 3145728,
+   "sha256_full": "49b53331c25e2be1d5d6a7de858f862e2ee668eeba549003422cbb3071eebdcb",
+   "sha256_minus_0x310": "10d4d55ea1a93a4cbf4c264c2ad06d016ed6a077acf09d3e2120af2cb9aa182c"
+  },
+  "keystorage.bin": {
+   "size": 524288,
+   "sha256_full": "f7c06b29931067a2685832e66d83089d641556ae9a62e3751c1f6b155669d74e",
+   "sha256_minus_0x310": "f133d3d43fd8d4479fe58e516f20005ccbeeb088fb216dd48898ed33649a969b"
+  },
+  "ldfw.img": {
+   "size": 8388608,
+   "sha256_full": "0112e75a070c1ffb2d0366eae604a7522e6bb79d671822eaa604b698a5a2c387",
+   "sha256_minus_0x310": "a780f30a38da4e571eca5975ef51165214ba7eb595902781c884e600a7f409b7"
+  },
+  "sboot.bin": {
+   "size": 8388608,
+   "sha256_full": "797fcba92b90e6ceadd55ffa6adaea64793c4a378c0dca26efc8ce9f89e37484",
+   "sha256_minus_0x310": "dedc2a714e18292d6ce97e9c2d5360eb4048c00ea4192785015fdf66b78f4be9"
+  },
+  "ssp.img": {
+   "size": 770048,
+   "sha256_full": "0ba2303611a5b1ccd464d8b035f1845437aa593ea5ed2cf1f4fecfdf3dc7f935",
+   "sha256_minus_0x310": "f41c45853639fd18c4ecb167559c1065af5e7672aac945526f3ac351392ccad0"
+  },
+  "tzar.img": {
+   "size": 5767952,
+   "sha256_full": "25ff497f65a119b4ef994d8f671e0342d87529c41100ee8677914fac5f7bd458",
+   "sha256_minus_0x310": "8a73db26e091de6e9c9c225bf599816323e4546ef765c0580526899c5a9f35ca"
+  },
+  "tzsw.img": {
+   "size": 2097152,
+   "sha256_full": "0b5423718416fc30dc417f044e3afacede69ed0849b6afc2b1061bf885c4acf9",
+   "sha256_minus_0x310": "e4ff2286e96ca1918b3052a93a94cad478a37ebb063ee89dfbed9dfde808020c"
+  },
+  "uh.bin": {
+   "size": 294312,
+   "sha256_full": "d6676ece442ce48966a556cdc59d2e54728d5b54c322a87be15da2b471a47351",
+   "sha256_minus_0x310": "a7124e3d1e9b5dd31af05afe9bd9b4fe438dc723dd5d9a80c2510df39f2931f3"
+  },
+  "up_param.bin": {
+   "size": 3062544,
+   "sha256_full": "06cd5937f17a0793e4b368fc2781640ee477142fa2b2eb72bec4d131c71f958a",
+   "sha256_minus_0x310": "1c75ebe5f7ea6809dac9e5c39a354115cb2419c72f76d13c845bf9004dfc4e1f"
+  },
+  "vbmeta.img": {
+   "size": 10128,
+   "sha256_full": "3d6aae6b94c5595d1a0dd7f55377c606b10d859e1928bae947ab821ba0089bae",
+   "sha256_minus_0x310": "6f0c438a0d8d2510a9ccdeb87c1abf8e927d445c7aa78fda94910595915bb403"
+  }
+ },
+ "tzar_files": {
+  "/lib32/libtuill.so": {
+   "size": 79128,
+   "sha256": "ff77e5197c692223896b1b3b5891653fc3059816ff9a99b46554875a9c440937"
+  },
+  "/lib32/libtuill_socket.so": {
+   "size": 21596,
+   "sha256": "2d04c29734134b6288eee11a7385c90042a77ca08ff3887bb7bf51202efc0897"
+  },
+  "/lib64/libtuill.so": {
+   "size": 75384,
+   "sha256": "a2d07c98c1b9dd084b4afef6ef7e76418c733680194de4cedbe2927d6528a180"
+  },
+  "/lib64/libtuill_socket.so": {
+   "size": 21872,
+   "sha256": "e825dc73ff0c41fb8caa2abe0278a8469d50c58a2a6daae6176352604ebdf63e"
+  },
+  "/sbin/tuill_osdrv": {
+   "size": 38416,
+   "sha256": "914abc4c25008c0fb37b6352d34b535dae5cdb6c7842d9d9b445ef3353fa3e59"
+  },
+  "/lib64/libtzsl.so": {
+   "size": 182016,
+   "sha256": "cfe9adc3e3a2fa79ab7c7e336d51f700d20bae2640bc707c53d36e6de9e4a843"
+  },
+  "/lib32/libtzsl.so": {
+   "size": 165144,
+   "sha256": "b534ba213f1823af172768d61bea856a27d45569ce36cdccafaa778e85a0d766"
+  },
+  "/lib64/libteesl.so": {
+   "size": 34168,
+   "sha256": "c63f3c582748066272448020680d85c1b39d533b57b13289dac8e75bd254b284"
+  },
+  "/lib32/libteesl.so": {
+   "size": 33892,
+   "sha256": "8b217fe05b0c513bff863b7cee479fab3c023f1cea5dd1c564e3d8ad46d51eba"
+  },
+  "/lib64/libgpapi.so": {
+   "size": 247480,
+   "sha256": "86aeac18921e191042bcb9a4e484ba08e16ca916d4a160f8047dcb0c57af1ad1"
+  },
+  "/lib32/libgpapi.so": {
+   "size": 275752,
+   "sha256": "a38f826a1e4c5821a587633b84e74b74a90eefea5ea7d9c29111b97172051ac4"
+  },
+  "/lib64/libmath.so": {
+   "size": 112064,
+   "sha256": "affb1cf461a0c17d4be8c44b807292ef7e58bde92b0a343455519bb3d956a81d"
+  },
+  "/lib32/libmath.so": {
+   "size": 70748,
+   "sha256": "22622f0abae22d7dd8da8c2d6ac93f75c802478ca1788aa8c8f34969c24add84"
+  },
+  "/lib64/libpthread.so": {
+   "size": 21944,
+   "sha256": "95b5fdf6dfdd75f9c85afcc2b615ee0bd8ee68d0e8076d773f9c7723adfdbe53"
+  },
+  "/lib32/libpthread.so": {
+   "size": 21640,
+   "sha256": "575f6fd7dc06e0101238ff05cd4eb1a42387009d038e13c41021fcc5fc386c26"
+  },
+  "/lib64/libioctx.so": {
+   "size": 38264,
+   "sha256": "d44a9828fc19268168c2fb3f26d334ba86a1fe75b5255d14fbe906bf624c7ca2"
+  },
+  "/lib32/libioctx.so": {
+   "size": 37988,
+   "sha256": "f23d2affe4c6a3857691b9568e4c2a25ec834bdc3ea1ca44b11515ebb64c4d2d"
+  },
+  "/lib64/librpmb.so": {
+   "size": 13616,
+   "sha256": "4ae706de9ccf57c86c6f082042b19232c3243443f288b50f585a79d29f428930"
+  },
+  "/lib32/librpmb.so": {
+   "size": 13360,
+   "sha256": "e777bc6a9156032ceb5376f489c7cdc48549255262dde4d5e16d3af908fb085b"
+  },
+  "/lib64/libtimer.so": {
+   "size": 13616,
+   "sha256": "11f9e34685f9da4b6b0f60447a1a79beb3dcf6dd42fac0223ebaf411ef7bbb49"
+  },
+  "/lib32/libtimer.so": {
+   "size": 13360,
+   "sha256": "748f9c5b2da37d58b8c1d0ef09e3742a10bc89e5b3c8425a496df6029f2f7691"
+  },
+  "/lib64/libdriver.so": {
+   "size": 21952,
+   "sha256": "2b1bf51f7f7dec4c4655e7a74ec0b90ce887e8d507aecff37d2afaab40da60b4"
+  },
+  "/lib32/libdriver.so": {
+   "size": 21648,
+   "sha256": "80fa4d66ca84632bb3005f509bf88f6e9df8eb57a20cab2cc7dea8b2aaeeb3f5"
+  },
+  "/lib64/libsecobj.so": {
+   "size": 21808,
+   "sha256": "b8726884db3dde8b46efc929e9efa658efcc24f6c3688a409853396eb738051b"
+  },
+  "/lib32/libsecobj.so": {
+   "size": 17456,
+   "sha256": "77a41400f62ba2473b55e2eafde814420ed79b5418ff738b5f2d4a1b88ad40f6"
+  },
+  "/lib64/libsmc.so": {
+   "size": 13616,
+   "sha256": "9749816dc72e0754e19a6c09efb1a0303fcd255a037001382c925b518e36abb8"
+  },
+  "/lib32/libsmc.so": {
+   "size": 13360,
+   "sha256": "59c57dc56681753f65518fed5aaa7b3fafa3a93ba99c0497e3f83f943139e1e0"
+  },
+  "/lib64/libtui.so": {
+   "size": 472768,
+   "sha256": "a7d30951dc2d78d06f87f97a0b415a9b2247fc8b71371009e81e36e60802eece"
+  },
+  "/lib32/libtui.so": {
+   "size": 660796,
+   "sha256": "97ae6ae5fe45f4e301ff4a0981699262149727c4e999365d013cac9cb186c369"
+  },
+  "/lib64/libtz_service.so": {
+   "size": 17720,
+   "sha256": "173df64607ff12138e6112732983ea9fb65a472c1b0daf3e8798e1f99e33af37"
+  },
+  "/lib32/libtz_service.so": {
+   "size": 13368,
+   "sha256": "b51b9a35654c772e5870d37517ef09c5b7847a4445c6a12cdde77ac2aee787a9"
+  },
+  "/lib64/libmemdb.so": {
+   "size": 17712,
+   "sha256": "ac481469f70e6ddd315ec747223db10bac318e5ae20629a32cf83cdbcf7dbf85"
+  },
+  "/lib32/libmemdb.so": {
+   "size": 17456,
+   "sha256": "174e4f04d2af20b9c0ff58b7cb01e4402eff97660cc669544d92b2ff7cad128b"
+  },
+  "/lib64/libacsd.so": {
+   "size": 21952,
+   "sha256": "78b65760f35e6c2b7539c631e987dc10d04912b714b99e4e78d9ca63fb91f636"
+  },
+  "/lib32/libacsd.so": {
+   "size": 21596,
+   "sha256": "6879da6cb156c9f67847f5a24cf372b2b048a77b5da9f127c146d7f6e8e427fb"
+  },
+  "/lib64/libtee_ext.so": {
+   "size": 83560,
+   "sha256": "6c51bf15898b3f8927c5fa5438de6bab391dbb6228258cb138a3aa2782e148c0"
+  },
+  "/lib32/libtee_ext.so": {
+   "size": 83192,
+   "sha256": "3fbe51dc9e7b5342064d5b0640e6616f4d18af6f4dba6d98f9e5edb340b1683d"
+  },
+  "/lib64/libloader.so": {
+   "size": 17784,
+   "sha256": "912c18884c2452e52ae0728e2b85f6873ae59f3511fc0ec40d31f245ab8e9b88"
+  },
+  "/lib32/libloader.so": {
+   "size": 13404,
+   "sha256": "ec156c9844d970623030d21e60142eef27cfc20856c32d863bd18215c0587318"
+  },
+  "/lib64/libtee_debugsl.so": {
+   "size": 13608,
+   "sha256": "6a2c2ec3f38caebb3419a55455ac0860f456fbbfeb749bdebaa437c51c44af72"
+  },
+  "/lib32/libtee_debugsl.so": {
+   "size": 13356,
+   "sha256": "9078aeb3b24077417e50f5e25be417a00c801419c35f9c09aa71dbfccd7ea0aa"
+  },
+  "/lib64/libdlmsl.so": {
+   "size": 17792,
+   "sha256": "79161be164bf3bb0295ff79c0df0718801c48e3c57b633e6236339a57996f56c"
+  },
+  "/lib32/libdlmsl.so": {
+   "size": 17532,
+   "sha256": "6397d40d30623c344281a5963436c1e8f3e6406b1e8353b7c7f73be463e716a0"
+  },
+  "/lib64/libringbuf.so": {
+   "size": 13464,
+   "sha256": "8262df1f9d248556b18cc3b7002fe98db088b1b359d9bd7feb0b9ee552f226f3"
+  },
+  "/lib32/libringbuf.so": {
+   "size": 13260,
+   "sha256": "7bdf661313fdbcb5dd1a10190acb94e204fcf0f15e5768bd39a0bd99d916344a"
+  },
+  "/lib64/libtzld.so": {
+   "size": 103816,
+   "sha256": "9733aa0506bb082183b6959614952250a328e3daafb5b33618ac02afd3403734"
+  },
+  "/lib32/libtzld.so": {
+   "size": 91332,
+   "sha256": "f5bac1c23ac7ccabe2b430a5126d7a5c28fe9f0206136d433c963508f7de8146"
+  },
+  "/lib32/libscrypto.so": {
+   "size": 1067076,
+   "sha256": "9161f10fe3aded2120eff42ad81494fab2bf02c2db02c7d214588c9a755f7872"
+  },
+  "/lib64/libscrypto.so": {
+   "size": 1606776,
+   "sha256": "30f40549a41d976944dceb26aa326ee3cc6e272b9ecec9efd2cb4e79d0c78cc8"
+  },
+  "/lib32/libc++.so": {
+   "size": 312376,
+   "sha256": "1a1f22876597dd11672fe755f704c3b9a60c95c38e00b79140c66ace37714b64"
+  },
+  "/lib64/libc++.so": {
+   "size": 374272,
+   "sha256": "a9664a21dd6be7a2f46903745beedbf31de3d3ab3a9dd40a33608ed668229286"
+  },
+  "/tzinitd": {
+   "size": 194064,
+   "sha256": "7e47cc70c40cad77931c36ebbc75418a16588ad38d940ab1b95f88d3a2c7665d"
+  },
+  "/etc/tzinitd/init.tzrc": {
+   "size": 1684,
+   "sha256": "52277f209e8e3279a3de97100ed97251efd616f690f63aa29b49dfcf3904e872"
+  },
+  "/etc/tzinitd/init.release.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/tmf.tzrc": {
+   "size": 317,
+   "sha256": "5615db8f87813bf4c21cc4e84f17926110823d0347e1dc05ea3ca0f37593fb77"
+  },
+  "/etc/tzinitd/tuill.tzrc": {
+   "size": 236,
+   "sha256": "9732f69d438deb2fd86cf65f7cb0c3d3f83add198cfcaf4940870a7c8adca7f7"
+  },
+  "/etc/tzinitd/tmf_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/tuill_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/ts.tzrc": {
+   "size": 235,
+   "sha256": "a49c412e818cd8126c48828082a2a9d66fe7ecffe39b91bef700c417003bbfae"
+  },
+  "/etc/tzinitd/ts_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/propd.tzrc": {
+   "size": 202,
+   "sha256": "d47b644aa6cb08187f9a65783feb19515d864f6c0bd38d02dee75fbc40b83322"
+  },
+  "/etc/tzinitd/propree.tzrc": {
+   "size": 210,
+   "sha256": "39688dd6685e699bfadf519ca4be1373fcf922a07cbcbb9b1df175d5744ec79a"
+  },
+  "/etc/tzinitd/acsd.tzrc": {
+   "size": 415,
+   "sha256": "d9b148d9bb264950d0fa5cf07a9379d1bf41fd9c1e6a1676df0521540959f76e"
+  },
+  "/etc/tzinitd/loader.tzrc": {
+   "size": 251,
+   "sha256": "1bc4f2f7dab2b7b2c974ba604870e32ab571348dc0a118cca34dd82be1ebd202"
+  },
+  "/etc/tzinitd/loader_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/mtracerd.tzrc": {
+   "size": 261,
+   "sha256": "979b944d66adfe41c06fc8fc09a79d07d8dadf2f212573a34f80a73088a7ef60"
+  },
+  "/etc/tzinitd/mtracerd_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/tz_boxd.tzrc": {
+   "size": 260,
+   "sha256": "58dddb984c2376cea9df7ee60b8dbe0eb64e229d8e5275d8d0b9fe04be313e99"
+  },
+  "/etc/tzinitd/tz_boxd_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/tzinitd/tun_invoke.tzrc": {
+   "size": 240,
+   "sha256": "a7d550baac66d86d17233906126f22d862d099d62ea56cfdd07b75003a107fdd"
+  },
+  "/etc/tzinitd/tun_invoke_stub.tzrc": {
+   "size": 0,
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "/etc/policydb.bin": {
+   "size": 19668,
+   "sha256": "0663faabf437a304008be62432a16cac08405ee6bfe6b958110fa6b7bbce9c9b"
+  },
+  "/sbin/acsd": {
+   "size": 46600,
+   "sha256": "39146634c7cac36418ad57d00c431057b9ada0b777b472dec6eb0ab2c189bced"
+  },
+  "/sbin/root_task": {
+   "size": 91584,
+   "sha256": "1cada0d917bc9ece07c02e63ee1b3d0348632311dce42fe72b047f9766094fda"
+  },
+  "/sbin/ts_driver": {
+   "size": 30320,
+   "sha256": "26b5e3b1202ac0abf3027c4c7772963eada2cd171d811a1ce66d00dd42e7d2cf"
+  },
+  "/sbin/propd": {
+   "size": 53184,
+   "sha256": "462c7481bfd04863bc485629a623b322f5f68967ba771fb8d7aa572d0490f608"
+  },
+  "/etc/propd/build_sl.prop": {
+   "size": 840,
+   "sha256": "d1b67e5691a42f43992d0c2f50aa053a78e9e90ed5575bdb23ad672d0b64ed05"
+  },
+  "/sbin/propree": {
+   "size": 21944,
+   "sha256": "a1ff6c662c465559b4d5e907b77c2fc6a722c24a4b08be9702945e08ef218788"
+  },
+  "/sbin/loader": {
+   "size": 26120,
+   "sha256": "2ccf213df02e886eee1e793db7c9ad30db89a62f22c29608631151033426c512"
+  }
+ }
+}
