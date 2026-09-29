@@ -104,10 +104,14 @@ def v_dex(data: bytes, path: str = "") -> dict:
         body = data[off:off + file_size]
         if zlib.adler32(body[12:]) & 0xFFFFFFFF != checksum:
             errs.append("dex at 0x%x: adler32 checksum mismatch" % off)
+        sec = {"offset": off, "version": ver, "size": file_size,
+               "class_defs": struct.unpack_from("<I", data, off + 0x60)[0]}
         if hashlib.sha1(body[32:]).digest() != body[12:32]:
-            errs.append("dex at 0x%x: SHA-1 signature mismatch" % off)
-        sections.append({"offset": off, "version": ver, "size": file_size,
-                         "class_defs": struct.unpack_from("<I", data, off + 0x60)[0]})
+            # The adler32 (which covers the SHA-1 field) still matching means the bytes are
+            # exactly what the last tool wrote; AOSP's hiddenapi rewrites boot-classpath dex
+            # and updates only the checksum. Record it, do not fail.
+            sec["sha1_stale"] = True
+        sections.append(sec)
         if not ver.isdigit() or int(ver) < 41:
             if file_size != len(data):
                 errs.append("dex file_size %d != actual %d" % (file_size, len(data)))
@@ -115,6 +119,9 @@ def v_dex(data: bytes, path: str = "") -> dict:
         off += file_size
     info = {"version": sections[0]["version"] if sections else None,
             "sections": len(sections), "class_defs": sum(x["class_defs"] for x in sections)}
+    if any(x.get("sha1_stale") for x in sections):
+        info["sha1_stale"] = True
+        info["note"] = "SHA-1 signature not updated after post-processing (adler32 verified)"
     return result(not errs, errs, info)
 
 
@@ -136,6 +143,8 @@ def v_zip(data: bytes, path: str = "") -> dict:
                 dr = v_dex(b)
                 dexes[zi.filename] = {"ok": dr["ok"], "class_defs": dr["info"].get("class_defs"),
                                       "version": dr["info"].get("version")}
+                if dr["info"].get("sha1_stale"):
+                    dexes[zi.filename]["sha1_stale"] = True
                 errs += ["%s: %s" % (zi.filename, e) for e in dr["errors"]]
     except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as e:
         errs.append(str(e))

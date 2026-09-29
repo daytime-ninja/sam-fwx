@@ -135,6 +135,55 @@ def parse_image(img: bytes) -> TzarImage:
     return t
 
 
+def find_archive(blob: bytes) -> Optional[tuple]:
+    """Locate an uncompressed startup archive embedded in ``blob`` (e.g. the Exynos 9820
+    kernel, where tzdev links startup.tzar in). Returns (offset, version, entries) of the
+    first candidate that walks exactly to its declared size, or None."""
+    p = blob.find(TZAR_MAGIC)
+    while p != -1:
+        if p + 16 <= len(blob):
+            total = struct.unpack_from("<I", blob, p + 8)[0]
+            if 16 < total <= len(blob) - p:
+                try:
+                    version, entries = parse_archive(blob[p:p + total])
+                    return p, version, entries
+                except (TzarError, UnicodeDecodeError, struct.error):
+                    pass
+        p = blob.find(TZAR_MAGIC, p + 1)
+    return None
+
+
+def find_chest(blob: bytes) -> Optional[tuple]:
+    """Locate the small file container embedded in a plaintext TEEGRIS kernel image
+    (Exynos 9820: holds ``bin/startup_loader``)::
+
+        u32 total, u32 count, u32 0, { u32 data_len, u32 name_len, name (NUL), data } * count
+
+    Returns (offset, [TzarEntry]) for the first 4-byte aligned candidate whose entries sum
+    exactly to ``total``; None otherwise."""
+    for p in range(0, len(blob) - 20, 4):
+        total, count, zero = struct.unpack_from("<III", blob, p)
+        if zero or not 0 < count <= 64 or not 32 < total <= len(blob) - p:
+            continue
+        q = p + 12
+        ents = []
+        try:
+            for _ in range(count):
+                dl, nl = struct.unpack_from("<II", blob, q)
+                if not 1 < nl <= 256 or blob[q + 8 + nl - 1] != 0:
+                    raise TzarError("bad name")
+                name = blob[q + 8:q + 8 + nl - 1].decode("ascii")
+                if not name.isprintable():
+                    raise TzarError("bad name")
+                ents.append(TzarEntry(name, q + 8 + nl - p, blob[q + 8 + nl:q + 8 + nl + dl]))
+                q += 8 + nl + dl
+        except (TzarError, struct.error, UnicodeDecodeError, IndexError):
+            continue
+        if q - p == total:
+            return p, ents
+    return None
+
+
 def elf_soname(data: bytes) -> Optional[str]:
     """DT_SONAME of an ELF, or None (used to name the rootcert records)."""
     from .elf import ElfFile, ElfError

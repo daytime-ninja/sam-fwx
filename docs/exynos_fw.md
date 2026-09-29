@@ -103,17 +103,59 @@ A35 timings: first run 170 s (90 s of it streaming `super.img.lz4`), cached re-r
 * **Encrypted TA container** (`PRVTEE`): magic `0x1e5be310`, u32 tag `0x20130724`, u32 payload size,
   high-entropy body. Reported as opaque (`valid: null`).
 
+## Exynos 9820 generation (Galaxy S10 family, verified on G970FXXSGHWC1)
+
+The same command handles it; the input may also be the download `.zip` (the tars are
+inflated once into the cache). What differs from the Exynos 1380 layout, and how it is
+handled:
+
+| Piece | Exynos 1380 (A35) | Exynos 9820 (S10e) |
+|---|---|---|
+| Partitions | `super.img`, EROFS | stand-alone `system.img` / `vendor.img`, ext4 |
+| TEEGRIS kernel | `tzsw.img`, BiEn-encrypted | inside `sboot.bin`, **plaintext**, embeds `bin/startup_loader`; extracted to `fs/BL/sboot.bin!teegris.bin`, covered by the vbmeta `bootloader` hash |
+| startup archive | BL `tzar.img` (LZ4, rootcert trailer) | linked into the kernel in AP `boot.img` (uncompressed); found by scanning the kernel, covered by the vbmeta `boot` hash |
+| TEE policy | `/etc/policydb.bin` (decoded) | none in the startup archive |
+| Root certificates | 3 × ECDSA P-256 in `librootcert.so` | 2 × RSA-2048 (both `CN=root`) in `librootcert.so` |
+| Trustlet signatures | ECDSA P-256 | RSA-2048: SEC2 PKCS#1 v1.5, SEC3 PSS (same signed data: ELF, plus the 8-byte extension for SEC3) |
+| APEX | `.apex` / `.capex` files | flattened directories under `/system/apex/<name>/` |
+| `precompiled_sepolicy` | odm | vendor |
+
+The SEC trailer is the same on both generations: `u8 n, id[n], u16be sig_len, sig,
+u16be cert_len, cert`. What looked like a NUL after the identity on the A35 is the high
+byte of `sig_len`: ECDSA signatures are shorter than 256 bytes.
+
+**Samsung ext4 header and FEC.** On the S10e, system and vendor each differ from their
+signed dm-verity tree in exactly one block: block 0, where 102 bytes in the first 152
+(the ext4 boot area) carry a Samsung header written after the tree was built. The
+verifier checks that the stored tree hashes to the signed root, then rebuilds the
+differing block from the image's own Reed-Solomon FEC data. The rebuilt block hashes
+to the stored leaf, which is what the device's dm-verity does on read. This is
+reported as `method: hashtree+fec` with the corrected block list, and as a warning.
+
+**Stale dex SHA-1.** Boot-classpath jars (framework, ext, telephony-common, knoxsdk,
+...) have correct dex adler32 checksums but stale SHA-1 signatures: AOSP's `hiddenapi`
+tool rewrites them after dexing and updates only the checksum. Since the adler32 covers
+the SHA-1 field, the bytes are exactly what the build wrote; the manifest records
+`sha1_stale` instead of failing the file.
+
+S10e numbers: 1,110 files, 1,105 valid, 0 invalid. All 28 SEC trustlets pass their
+RSA signature and chain checks. 935 ELFs agree with pyelftools. The ext4 block audit is
+clean on both images. All 1,736 vendor inode labels match `file_contexts`. Unlike the A35,
+the S10e's `precompiled_sepolicy` hashes match the shipped system policy, so it is loaded
+as-is at boot.
+
 ## Module map (for the Rust port)
 
 | Module | Rust equivalent / crate |
 |---|---|
 | `xxh.py`, `lz4.py` | own code (or `lz4_flex`) |
-| `tarmd5.py` | `tar` + `md-5` |
-| `sparse.py`, `lp.py`, `super_split.py` | own code |
+| `tarmd5.py`, `sources.py` | `tar` + `md-5`, `zip` |
+| `sparse.py`, `lp.py`, `super_split.py`, `bootimg.py` | own code |
+| `fec.py` | own code (GF(2^8) Reed-Solomon, 2 roots) |
 | `avb.py` | own code; RSA via `num-bigint`, `sha2` |
 | `erofs.py`, `ext4.py` | own code |
 | `elf.py` | own code or `goblin` |
-| `ecdsa.py` | own code or `p256` + `x509-parser` |
+| `ecdsa.py` (X.509, ECDSA P-256/384, RSA PKCS#1 v1.5 + PSS) | own code or `p256`, `rsa`, `x509-parser` |
 | `trustlet.py`, `tzar.py`, `sepolicy_bin.py`, `labels.py` | own code (`regex` for file_contexts) |
 | `validate.py` | `zip`, `adler`, `sha1`, `quick-xml` |
 | `cache.py` | `rusqlite` |

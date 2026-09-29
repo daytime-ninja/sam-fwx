@@ -58,6 +58,48 @@ class _Target:
                 pass
 
 
+def expand(chunks: Iterable[bytes], path: str) -> dict:
+    """Write a stand-alone partition image (sparse or raw stream) to ``path`` as a raw image.
+
+    Used for pre-dynamic-partition devices where system.img / vendor.img ship on their own.
+    """
+    it = iter(chunks)
+    first = next(it)
+
+    def rest():
+        yield first
+        yield from it
+
+    tmp = path + ".part"
+    info: dict = {}
+    with open(tmp, "wb") as f:
+        if sparse.is_sparse(first):
+            for off, kind, data, length in sparse.iter_sparse(rest()):
+                if kind == "end":
+                    f.truncate(off)
+                    info = {"sparse": data, "raw_size": off}
+                    break
+                if kind == "raw":
+                    f.seek(off)
+                    f.write(data)
+                elif kind == "fill" and data != b"\0\0\0\0":
+                    f.seek(off)
+                    blk = data * (1 << 18)
+                    n = length
+                    while n:
+                        k = min(n, len(blk))
+                        f.write(blk[:k])
+                        n -= k
+        else:
+            n = 0
+            for c in rest():
+                f.write(c)
+                n += len(c)
+            info = {"sparse": None, "raw_size": n}
+    os.replace(tmp, path)
+    return info
+
+
 def split(chunks: Iterable[bytes], outdir: str, want: Optional[List[str]] = None,
           progress: Optional[Callable[[int, int], None]] = None) -> dict:
     """Consume a decompressed super image stream; write ``<outdir>/<name>.img``.

@@ -27,7 +27,8 @@ def _manifest():
 def test_report_clean():
     r = _report()
     assert r["ok"], (r["errors"], r["validation"]["invalid_files"][:5])
-    assert all(v["ok"] for v in r["stages"]["super"]["verify"].values() if v["ok"] is not None)
+    stage = r["stages"].get("super") or r["stages"]["images"]   # dynamic vs standalone partitions
+    assert stage["verify"] and all(v["ok"] for v in stage["verify"].values() if v["ok"] is not None)
 
 
 def test_trustlets_all_verified():
@@ -44,9 +45,13 @@ def test_sepolicy_crosschecks():
     assert s["precompiled_complete"]
 
 
-def test_tzar_policy_decoded():
+def test_teegris_stage():
     t = _report()["stages"]["tzar"]
-    assert t["ok"] and t["policy_complete"] and t["root_certificates"] == 3
+    assert t["ok"] and t["files"] and t["root_certificates"] >= 1
+    # policydb.bin exists from the Exynos 1380 generation on; when present it must fully parse
+    assert t["policy_complete"] or not t["policy_present"]
+    if t.get("container_verified_by"):
+        assert t["container_verified_by"]["ok"]
 
 
 def test_files_match_manifest_hashes():

@@ -52,6 +52,9 @@ OID_NAMES = {
     "2.5.4.11": "OU", "0.9.2342.19200300.100.1.25": "DC", "1.2.840.10045.2.1": "ecPublicKey",
     "1.2.840.10045.3.1.7": "prime256v1", "1.3.132.0.34": "secp384r1",
     "1.2.840.10045.4.3.2": "ecdsa-with-SHA256", "1.2.840.10045.4.3.3": "ecdsa-with-SHA384",
+    "1.2.840.113549.1.1.1": "rsaEncryption", "1.2.840.113549.1.1.5": "sha1WithRSAEncryption",
+    "1.2.840.113549.1.1.11": "sha256WithRSAEncryption", "1.2.840.113549.1.1.12": "sha384WithRSAEncryption",
+    "1.2.840.113549.1.1.13": "sha512WithRSAEncryption",
 }
 
 
@@ -217,10 +220,92 @@ def verify(pub_hex: str, curve: str, digest: bytes, r: int, s: int) -> bool:
 
 
 def hash_for(sig_alg: str) -> str:
-    return "sha384" if "384" in (sig_alg or "") else "sha256"
+    a = sig_alg or ""
+    if "SHA1" in a.upper():
+        return "sha1"
+    for n in ("384", "512"):
+        if n in a:
+            return "sha" + n
+    return "sha256"
 
 
-def verify_cert_sig(child: dict, issuer_pub_hex: str, curve: str) -> bool:
-    r, s = parse_sig(bytes.fromhex(child["signature"]))
-    d = hashlib.new(hash_for(child["sig_alg"]), bytes.fromhex(child["tbs"])).digest()
-    return verify(issuer_pub_hex, curve, d, r, s)
+# ---- RSA (PKCS#1 v1.5), used by older TEEGRIS roots and trustlet certificates ----------------
+
+_DIGEST_INFO = {
+    "sha1": bytes.fromhex("3021300906052b0e03021a05000414"),
+    "sha256": bytes.fromhex("3031300d060960864801650304020105000420"),
+    "sha384": bytes.fromhex("3041300d060960864801650304020205000430"),
+    "sha512": bytes.fromhex("3051300d060960864801650304020305000440"),
+}
+
+
+def rsa_public(pub_hex: str) -> Tuple[int, int]:
+    """(n, e) from a DER RSAPublicKey (the contents of an rsaEncryption SPKI bit string)."""
+    der = bytes.fromhex(pub_hex)
+    t, s, e, _ = der_read(der, 0)
+    if t != 0x30:
+        raise DerError("RSAPublicKey is not a SEQUENCE")
+    (_t1, ns, ne), (_t2, es, ee) = der_children(der, s, e)[:2]
+    return int.from_bytes(der[ns:ne], "big"), int.from_bytes(der[es:ee], "big")
+
+
+def rsa_verify(pub_hex: str, digest: bytes, sig: bytes, hname: str) -> bool:
+    n, e = rsa_public(pub_hex)
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k:
+        return False
+    em = pow(int.from_bytes(sig, "big"), e, n).to_bytes(k, "big")
+    t = _DIGEST_INFO[hname] + digest
+    return em == b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+
+
+def _mgf1(seed: bytes, length: int, hname: str) -> bytes:
+    out = b""
+    c = 0
+    while len(out) < length:
+        out += hashlib.new(hname, seed + c.to_bytes(4, "big")).digest()
+        c += 1
+    return out[:length]
+
+
+def rsa_pss_verify(pub_hex: str, digest: bytes, sig: bytes, hname: str) -> bool:
+    """EMSA-PSS verification (MGF1 with the same hash; salt length taken from the encoding)."""
+    n, e = rsa_public(pub_hex)
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k:
+        return False
+    embits = n.bit_length() - 1
+    emlen = (embits + 7) // 8
+    em = pow(int.from_bytes(sig, "big"), e, n).to_bytes(k, "big")[-emlen:]
+    hlen = len(digest)
+    if em[-1] != 0xBC or emlen < hlen + 2:
+        return False
+    masked, h = em[:emlen - hlen - 1], em[emlen - hlen - 1:-1]
+    db = bytes(a ^ b for a, b in zip(masked, _mgf1(h, len(masked), hname)))
+    db = bytes([db[0] & (0xFF >> (8 * emlen - embits))]) + db[1:]
+    i = 0
+    while i < len(db) and db[i] == 0:
+        i += 1
+    if i >= len(db) or db[i] != 1:
+        return False
+    salt = db[i + 1:]
+    return hashlib.new(hname, bytes(8) + digest + salt).digest() == h
+
+
+def verify_with(key_cert: dict, digest: bytes, sig: bytes, hname: str = "sha256") -> bool:
+    """Verify ``sig`` over ``digest`` with the public key of ``key_cert`` (RSA or EC).
+
+    RSA signatures are accepted in PKCS#1 v1.5 or PSS encoding (both are used by TEEGRIS).
+    """
+    if key_cert["key_alg"] == "rsaEncryption":
+        return (rsa_verify(key_cert["public_key"], digest, sig, hname)
+                or rsa_pss_verify(key_cert["public_key"], digest, sig, hname))
+    r, s = parse_sig(sig)
+    return verify(key_cert["public_key"], key_cert["curve"], digest, r, s)
+
+
+def verify_cert_sig(child: dict, issuer: dict) -> bool:
+    """True when ``child`` is signed by the key of certificate ``issuer``."""
+    hname = hash_for(child["sig_alg"])
+    d = hashlib.new(hname, bytes.fromhex(child["tbs"])).digest()
+    return verify_with(issuer, d, bytes.fromhex(child["signature"]), hname)

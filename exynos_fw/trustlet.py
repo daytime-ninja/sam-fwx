@@ -6,9 +6,12 @@ TEEGRIS SEC2 / SEC3 (``/vendor/tee``, ``/vendor/tee/driver``), verified on the A
     +0x04  u32 BE  ELF size
     +0x08  ELF image (an AArch64/ARM shared object with TA_property sections)
     SEC3 only:  u32 BE, u32 BE    signed extension words (seen: 4, 11)
-    u8 n, char[n], NUL            "<profile>:<authority>" identity, e.g. samsung_drv:samsung_drv
-    u8 m, DER ECDSA signature     SEC2: over SHA-256(ELF); SEC3: over SHA-256(ELF || ext words)
-    u16 BE k, DER X.509 cert      leaf certificate (issuer s5e8835root / s5e8835dlroot)
+    u8 n, char[n]                 "<profile>:<authority>" identity, e.g. samsung_drv:samsung_drv
+    u16 BE m, signature           SEC2: over SHA-256(ELF); SEC3: over SHA-256(ELF || ext words)
+                                  Exynos 1380: DER ECDSA-P256; Exynos 9820: RSA-2048 (SEC2
+                                  PKCS#1 v1.5, SEC3 PSS)
+    u16 BE k, DER X.509 cert      leaf certificate (1380: issuer s5e8835root / s5e8835dlroot;
+                                  9820: RSA issuer "root")
 
 The leaf certificate chains to self-signed roots shipped in ``librootcert.so`` inside
 the BL package's tzar.img, so every TA can be verified end to end.
@@ -28,15 +31,14 @@ SEC_MAGICS = (b"SEC2", b"SEC3")
 MCLF_MAGIC = b"MCLF"
 ENC_MAGIC = struct.pack("<I", 0x1E5BE310)
 
-# roots registered by the pipeline (from tzar librootcert); subject CN -> cert dict
+# roots registered by the pipeline (from librootcert.so); keyed by serial, several roots
+# may share a subject name (the Exynos 9820 generation ships two RSA roots named "root")
 _ROOTS: Dict[str, dict] = {}
 
 
 def register_roots(certs: List[dict]) -> None:
     for c in certs:
-        cn = [p.split("=", 1)[1] for p in c["subject"].split(", ") if p.startswith("CN=")]
-        if cn:
-            _ROOTS[cn[0]] = c
+        _ROOTS[c["serial"] + "/" + c["subject"]] = c
 
 
 def roots() -> Dict[str, dict]:
@@ -101,11 +103,36 @@ def custom_properties(e: elf.ElfFile) -> List[dict]:
 def _verify_chain(cert: dict) -> dict:
     issuer_cn = [p.split("=", 1)[1] for p in cert["issuer"].split(", ") if p.startswith("CN=")]
     issuer_cn = issuer_cn[0] if issuer_cn else None
-    root = _ROOTS.get(issuer_cn)
-    if root is None:
+    cands = [r for r in _ROOTS.values() if r["subject"] == cert["issuer"]]
+    if not cands:
         return {"issuer": issuer_cn, "ok": None, "note": "issuer root not available (extract tzar too)"}
-    ok = ecdsa.verify_cert_sig(cert, root["public_key"], root["curve"])
-    return {"issuer": issuer_cn, "ok": ok}
+    for r in cands:
+        try:
+            if ecdsa.verify_cert_sig(cert, r):
+                return {"issuer": issuer_cn, "ok": True, "root_serial": r["serial"]}
+        except (ecdsa.DerError, ValueError):
+            continue
+    return {"issuer": issuer_cn, "ok": False}
+
+
+def _sec_trailer(d: bytes, q: int):
+    """Parse the identity / signature / certificate trailer starting at ``q``::
+
+        u8 n, id[n], u16be m, sig[m], u16be k, cert[k]      (must end exactly at EOF)
+
+    Same on both generations; only the signature scheme differs (ECDSA-P256 DER on the
+    Exynos 1380, RSA-2048 PKCS#1 v1.5 or PSS on the Exynos 9820).
+    """
+    nl = d[q]
+    ident = d[q + 1:q + 1 + nl].decode("utf-8", "replace")
+    p = q + 1 + nl
+    sl = struct.unpack_from(">H", d, p)[0]
+    sig = d[p + 2:p + 2 + sl]
+    cl = struct.unpack_from(">H", d, p + 2 + sl)[0]
+    end = p + 4 + sl + cl
+    if end != len(d):
+        raise ValueError("trailer ends at %d, file is %d bytes" % (end, len(d)))
+    return ident, sig, d[p + 4 + sl:end], end
 
 
 def parse(data: bytes, path: str = "") -> dict:
@@ -134,21 +161,9 @@ def _parse_sec(d: bytes, fmt: str) -> dict:
             ext = d[q:q + 8]
             out["sec3_ext"] = list(struct.unpack(">II", ext))
             q += 8
-        nl = d[q]
-        ident = d[q + 1:q + 1 + nl].decode("utf-8", "replace")
-        if d[q + 1 + nl] != 0:
-            errs.append("identity string not NUL terminated")
-        q += nl + 2
-        sl = d[q]
-        sig = d[q + 1:q + 1 + sl]
-        q += 1 + sl
-        cl = struct.unpack_from(">H", d, q)[0]
-        cert_der = d[q + 2:q + 2 + cl]
-        q += 2 + cl
-    except (IndexError, struct.error):
-        return {"ok": False, "errors": ["truncated trailer"], "format": fmt}
-    if q != len(d):
-        errs.append("trailer leaves %d unparsed bytes" % (len(d) - q))
+        ident, sig, cert_der, q = _sec_trailer(d, q)
+    except (IndexError, struct.error, ValueError) as ex:
+        return {"ok": False, "errors": ["unparsable trailer: %s" % ex], "format": fmt}
     prof, _, auth = ident.partition(":")
     out.update({"identity": ident, "profile": prof, "authority": auth, "elf_size": n,
                 "elf_sha256": hashlib.sha256(elf_bytes).hexdigest()})
@@ -169,13 +184,13 @@ def _parse_sec(d: bytes, fmt: str) -> dict:
     try:
         cert = ecdsa.parse_cert(cert_der)
         out["certificate"] = {k: cert[k] for k in ("subject", "issuer", "serial", "not_before",
-                                                    "not_after", "curve", "sig_alg")}
-        r, s = ecdsa.parse_sig(sig)
+                                                    "not_after", "key_alg", "curve", "sig_alg")}
         digest = hashlib.sha256(elf_bytes + ext).digest()
-        sig_ok = ecdsa.verify(cert["public_key"], cert["curve"], digest, r, s)
-        out["signature"] = {"ok": sig_ok, "signed": "sha256(elf%s)" % (" || ext" if ext else "")}
+        sig_ok = ecdsa.verify_with(cert, digest, sig, "sha256")
+        out["signature"] = {"ok": sig_ok, "algorithm": "RSA" if cert["key_alg"] == "rsaEncryption" else "ECDSA",
+                            "signed": "sha256(elf%s)" % (" || ext" if ext else "")}
         if not sig_ok:
-            errs.append("ECDSA signature does not verify with the embedded certificate")
+            errs.append("signature does not verify with the embedded certificate")
         out["chain"] = _verify_chain(cert)
         if out["chain"]["ok"] is False:
             errs.append("leaf certificate is not signed by root %s" % out["chain"]["issuer"])

@@ -191,10 +191,9 @@ def _open(src):
     return src, False
 
 
-def _hashtree_root(f: BinaryIO, image_size: int, alg: str, salt: bytes,
-                   dbs: int, hbs: int, read_chunk: int = 8 << 20) -> bytes:
+def _leaf_level(f: BinaryIO, image_size: int, alg: str, salt: bytes, dbs: int,
+                read_chunk: int = 8 << 20) -> bytes:
     base = hashlib.new(alg, salt)
-    dsz = base.digest_size
     level = bytearray()
     f.seek(0)
     left = image_size
@@ -211,7 +210,13 @@ def _hashtree_root(f: BinaryIO, image_size: int, alg: str, salt: bytes,
             if len(blk) < dbs:
                 h.update(bytes(dbs - len(blk)))
             level += h.digest()
-    # pad each level to whole hash blocks; stop when a level fits in one block
+    return bytes(level)
+
+
+def _root_from_level(level: bytes, alg: str, salt: bytes, hbs: int) -> bytes:
+    """Hash upwards from one tree level (padded to hash blocks) to the root digest."""
+    base = hashlib.new(alg, salt)
+    level = bytearray(level)
     while True:
         if len(level) % hbs:
             level += bytes(hbs - len(level) % hbs)
@@ -226,11 +231,39 @@ def _hashtree_root(f: BinaryIO, image_size: int, alg: str, salt: bytes,
         level = nxt
     h = base.copy()
     h.update(bytes(level))
-    return h.digest()[:dsz]
+    return h.digest()
+
+
+def _hashtree_root(f: BinaryIO, image_size: int, alg: str, salt: bytes,
+                   dbs: int, hbs: int, read_chunk: int = 8 << 20) -> bytes:
+    return _root_from_level(_leaf_level(f, image_size, alg, salt, dbs, read_chunk), alg, salt, hbs)
+
+
+def level_sizes(image_size: int, dbs: int, hbs: int, dsz: int) -> list:
+    """Sizes of the stored hash-tree levels, leaves first (avbtool calc_hash_level_offsets)."""
+    sizes = []
+    size = image_size
+    while size > hbs:
+        nblocks = (size + dbs - 1) // dbs if not sizes else (size + hbs - 1) // hbs
+        lsz = (nblocks * dsz + hbs - 1) // hbs * hbs
+        sizes.append(lsz)
+        size = lsz
+    return sizes
+
+
+MAX_FEC_BLOCKS = 64
 
 
 def verify_image(src, desc: dict) -> dict:
-    """Verify an image (path or file object) against a hashtree or hash descriptor."""
+    """Verify an image (path or file object) against a hashtree or hash descriptor.
+
+    Hashtree images whose data differs from the tree in a few blocks are checked further:
+    the stored tree must hash to the signed root, and every differing block must be
+    restored by the image's own FEC data to a block whose hash matches the stored leaf.
+    That is reported as ``ok`` with the corrected block list (Samsung stamps a small header
+    into block 0 of some ext4 images after the tree is built; the device's dm-verity FEC
+    corrects it on read).
+    """
     alg = desc["hash_algorithm"]
     salt = bytes.fromhex(desc["salt"])
     f, close = _open(src)
@@ -239,10 +272,13 @@ def verify_image(src, desc: dict) -> dict:
         if "root_digest" in desc:
             if desc["image_size"] == 0:
                 return {"ok": True, "method": "hashtree", "note": "empty"}
-            got = _hashtree_root(f, desc["image_size"], alg, salt,
-                                 desc["data_block_size"], desc["hash_block_size"])
-            return {"ok": got.hex() == desc["root_digest"], "method": "hashtree",
-                    "computed": got.hex(), "expected": desc["root_digest"]}
+            leaves = _leaf_level(f, desc["image_size"], alg, salt, desc["data_block_size"])
+            got = _root_from_level(leaves, alg, salt, desc["hash_block_size"])
+            res = {"ok": got.hex() == desc["root_digest"], "method": "hashtree",
+                   "computed": got.hex(), "expected": desc["root_digest"]}
+            if not res["ok"]:
+                res.update(_fec_repair(f, desc, leaves, alg, salt))
+            return res
         h = hashlib.new(alg, salt)
         left = desc["image_size"]
         while left:
@@ -256,3 +292,38 @@ def verify_image(src, desc: dict) -> dict:
     finally:
         if close:
             f.close()
+
+
+def _fec_repair(f: BinaryIO, desc: dict, leaves: bytes, alg: str, salt: bytes) -> dict:
+    from . import fec
+    dsz = hashlib.new(alg).digest_size
+    sizes = level_sizes(desc["image_size"], desc["data_block_size"], desc["hash_block_size"], dsz)
+    if not sizes or desc["tree_size"] != sum(sizes):
+        return {"fec": "tree layout not understood"}
+    f.seek(desc["tree_offset"] + sum(sizes[1:]))  # leaves are stored last
+    stored = f.read(len(leaves))
+    if _root_from_level(stored, alg, salt, desc["hash_block_size"]).hex() != desc["root_digest"]:
+        return {"fec": "stored hash tree does not match the signed root"}
+    bad = [i for i in range(len(leaves) // dsz) if leaves[i * dsz:(i + 1) * dsz] != stored[i * dsz:(i + 1) * dsz]]
+    if len(bad) > MAX_FEC_BLOCKS:
+        return {"fec": "%d blocks differ from the tree; not attempting correction" % len(bad)}
+    if not desc.get("fec_size") or not desc.get("fec_num_roots"):
+        return {"fec": "no FEC data", "differing_blocks": bad}
+    fixed = []
+    for b in bad:
+        try:
+            blk = fec.correct_block(f, b, desc["fec_offset"], desc["fec_offset"], desc["fec_size"],
+                                    desc["fec_num_roots"])
+        except fec.FecError as ex:
+            return {"fec": str(ex), "differing_blocks": bad}
+        h = hashlib.new(alg, salt)
+        h.update(blk or b"")
+        if blk is None or h.digest() != stored[b * dsz:(b + 1) * dsz]:
+            return {"fec": "block %d not correctable" % b, "differing_blocks": bad}
+        f.seek(b * desc["data_block_size"])
+        shipped = f.read(desc["data_block_size"])
+        d = fec.describe_diff(blk, shipped)
+        fixed.append({"block": b, "differing_bytes": d["differing_bytes"],
+                      "byte_range": [d["first"], d["last"]]})
+    return {"ok": True, "method": "hashtree+fec", "fec_corrected_blocks": fixed,
+            "note": "image matches the signed tree except for FEC-correctable blocks"}

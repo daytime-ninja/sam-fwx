@@ -25,12 +25,13 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
-from . import avb, ecdsa, erofs, ext4, lz4, super_split, tarmd5, trustlet, tzar, validate
-from . import sepolicy_bin
+from . import avb, bootimg, ecdsa, erofs, ext4, lz4, super_split, tarmd5, trustlet, tzar, validate
+from . import sepolicy_bin, sources
 from .cache import Cache, file_fingerprint, fingerprint
 
-PIPELINE_VERSION = 1       # bump when selection/output layout changes
-VALIDATOR_VERSION = 3      # bump when validators change (re-validates cached objects)
+PIPELINE_VERSION = 2       # bump when selection/output layout changes
+VALIDATOR_VERSION = 4      # bump when validators change (re-validates cached objects)
+VERIFY_VERSION = 2         # bump when partition-image verification changes (re-verifies stages)
 
 CATEGORIES = ("tzar", "trustlets", "vendor-libs", "framework", "sepolicy")
 
@@ -43,6 +44,9 @@ RULES: List[Tuple[str, str, "re.Pattern"]] = [
     ("vendor-libs", "odm", re.compile(r"^/lib(64)?/.+\.so$")),
     ("framework", "system", re.compile(r"^/system/framework/.+\.jar$")),
     ("framework", "system", re.compile(r"^/system/system_ext/framework/.+\.jar$")),
+    # flattened APEXes (directories instead of .apex files; e.g. Android 12 on the S10)
+    ("framework", "system", re.compile(r"^/system/(system_ext/)?apex/[^/]+/javalib/.+\.jar$")),
+    ("vendor-libs", "vendor", re.compile(r"^/apex/[^/]+/lib(64)?/.+\.so$")),
     ("framework", "product", re.compile(r"^/framework/.+\.jar$")),
     ("sepolicy", "vendor", re.compile(r"^/etc/selinux/")),
     ("sepolicy", "odm", re.compile(r"^/etc/selinux/")),
@@ -118,6 +122,8 @@ class Run:
                              "stages": {}, "warnings": [], "errors": []}
         self.t0 = time.time()
         self.tee_policy: Optional[dict] = None
+        self.vb_descs: Dict[str, dict] = {}
+        self.part_src: Dict[str, str] = {}   # partition -> source-chain prefix
         self.build = None
 
     # ---- helpers -------------------------------------------------------------------------
@@ -146,6 +152,7 @@ class Run:
 
     # ---- packages ------------------------------------------------------------------------
     def load_packages(self) -> None:
+        self.fw_dir = sources.resolve(self.fw_dir, self.cache, self.log)
         pkgs = tarmd5.find_packages(self.fw_dir)
         if not pkgs:
             raise PipelineError("no *.tar.md5 packages in %s" % self.fw_dir)
@@ -201,88 +208,181 @@ class Run:
         self.cache.memo_set("member:" + key, sha)
         return data, key
 
-    # ---- BL: tzar ------------------------------------------------------------------------
-    def do_tzar(self) -> None:
+    # ---- TEEGRIS: startup archive, root certificates, policy, plaintext kernel ----------------
+    def _startup_archive(self) -> Optional[dict]:
+        """Find the TEEGRIS startup archive for this firmware generation.
+
+        * Exynos 1380 era: BL ``tzar.img`` (LZ4 legacy frame + rootcert trailer).
+        * Exynos 9820 era: no tzar.img; tzdev links ``startup.tzar`` into the kernel in
+          AP ``boot.img``.
+        """
+        bl = self.pkgs.get("BL")
+        if bl and bl.member("tzar.img"):
+            data, _ = self.member_bytes("BL", "tzar.img")
+            img = tzar.parse_image(data)
+            return {"source": "BL:tzar.img", "rel": "fs/BL/tzar.img!", "entries": img.entries,
+                    "version": img.version, "records": img.extra_records, "build_id": img.build_id,
+                    "compressed_size": img.compressed_size,
+                    "signer_offset": img.signer_offset, "verified_by": None}
+        ap = self.pkgs.get("AP")
+        if ap and ap.member("boot.img"):
+            data, _ = self.member_bytes("AP", "boot.img")
+            bi = bootimg.parse(data)
+            hit = tzar.find_archive(bi["kernel"])
+            if hit:
+                off, version, entries = hit
+                return {"source": "AP:boot.img!kernel!startup.tzar", "rel": "fs/AP/boot.img!kernel!startup.tzar!",
+                        "entries": entries, "version": version, "records": [], "build_id": None,
+                        "kernel_offset": off,
+                        "compressed_size": None, "signer_offset": None,
+                        "verified_by": self._verify_member("AP", "boot.img", "boot", data)}
+        return None
+
+    def _verify_member(self, slot: str, member: str, partition: str, data: bytes) -> Optional[dict]:
+        """Check a package member against the signed vbmeta hash descriptor for ``partition``."""
+        d = (self.vb_descs or {}).get(partition)
+        if not d or "digest" not in d:
+            return None
+        r = avb.verify_image(io.BytesIO(data), d)
+        res = {"partition": partition, "ok": r["ok"], "method": "vbmeta hash"}
+        if not r["ok"]:
+            self.report["errors"].append("%s:%s fails its vbmeta hash" % (slot, member))
+        return res
+
+    def do_teegris(self, register_only: bool = False) -> None:
         t = time.time()
-        data, _ = self.member_bytes("BL", "tzar.img")
-        img = tzar.parse_image(data)
-        base = "fs/BL/tzar.img!"
-        entries = []
-        for e in img.entries:
-            sha = self._store(e.data)
-            rel = base + _safe(e.path)
-            ent = Entry("BL:tzar.img!" + e.path, rel, "tzar", ["tzar"], sha, len(e.data))
-            self._add(ent)
-            entries.append({"path": e.path, "size": len(e.data), "sha256": sha})
-        # rootcert records and the root certificates inside them
-        certs, rc = [], []
-        for i, rec in enumerate(img.extra_records):
-            ef = None
-            try:
-                from .elf import ElfFile
-                ef = ElfFile(rec)
-            except Exception:
-                pass
-            bits = ef.bits if ef else 0
-            name = "librootcert%s.so" % ("64" if bits == 64 else "32" if bits == 32 else str(i))
-            sha = self._store(rec)
-            self._add(Entry("BL:tzar.img#rootcert[%d]" % i, "fs/BL/tzar.img!/_rootcert/" + name,
-                            "tzar", ["tzar"], sha, len(rec)))
-            rc.append({"index": i, "file": name, "sha256": sha, "size": len(rec)})
-            for m in re.finditer(rb"\x30\x82", rec):
+        arc = self._startup_archive()
+        if arc is None:
+            self.report["errors"].append("no TEEGRIS startup archive found (neither BL tzar.img "
+                                         "nor a kernel-embedded startup.tzar)")
+            return
+        # root certificates: tzar.img trailer records (1380) or librootcert.so entries (9820)
+        cert_blobs = [("record[%d]" % i, r) for i, r in enumerate(arc["records"])]
+        cert_blobs += [(e.path, e.data) for e in arc["entries"] if "rootcert" in e.path.rsplit("/", 1)[-1]]
+        certs = []
+        for origin, blob in cert_blobs:
+            for m in re.finditer(rb"\x30\x82", blob):
                 try:
-                    ln = ecdsa.der_total_len(rec, m.start())
-                    der = rec[m.start():m.start() + ln]
+                    ln = ecdsa.der_total_len(blob, m.start())
+                    der = blob[m.start():m.start() + ln]
                     c = ecdsa.parse_cert(der)
                 except Exception:
                     continue
                 if any(x["serial"] == c["serial"] for x in certs):
                     continue
-                c["self_signed_ok"] = ecdsa.verify_cert_sig(c, c["public_key"], c["curve"])
-                c["der_sha256"] = hashlib.sha256(der).hexdigest()
-                cn = [p.split("=", 1)[1] for p in c["subject"].split(", ") if p.startswith("CN=")][0]
-                dsha = self._store(der)
-                self._add(Entry("BL:tzar.img#rootcert/" + cn, "derived/tzar/rootcerts/%s.der" % cn,
-                                "tzar", ["tzar"], dsha, len(der), "derived"))
+                c["self_signed_ok"] = ecdsa.verify_cert_sig(c, c)
+                c["der"] = der
+                c["origin"] = origin
                 certs.append(c)
         trustlet.register_roots(certs)
-        # decoded policy and services
-        pol_out = None
-        pe = [e for e in img.entries if e.path == "/etc/policydb.bin"]
-        if pe:
-            p = sepolicy_bin.Policy(pe[0].data)
-            pol_out = p.to_dict()
-            self.tee_policy = pol_out
-            self._derived_json("derived/tzar/policydb.json", pol_out, "tzar", "BL:tzar.img!/etc/policydb.bin")
-            self._derived_text("derived/tzar/policydb.rules.txt", p.rules_text(), "tzar",
-                               "BL:tzar.img!/etc/policydb.bin")
-        services = parse_tzrc({e.path: e.data for e in img.entries if e.path.endswith(".tzrc")})
+        pe = [e for e in arc["entries"] if e.path.endswith("policydb.bin")]
+        pol = sepolicy_bin.Policy(pe[0].data) if pe else None
+        self.tee_policy = pol.to_dict() if pol else None
+        if register_only:
+            return
+
+        entries = []
+        for e in arc["entries"]:
+            sha = self._store(e.data)
+            path = e.path if e.path.startswith("/") else "/" + e.path
+            self._add(Entry(arc["source"] + "!" + path, arc["rel"] + _safe(path), "tzar", ["tzar"], sha,
+                            len(e.data)))
+            entries.append({"path": e.path, "size": len(e.data), "sha256": sha})
+        rc = []
+        for i, rec in enumerate(arc["records"]):
+            bits = rec[4] * 32 if rec[:4] == b"\x7fELF" else 0
+            name = "librootcert%s.so" % ("64" if bits == 64 else "32" if bits == 32 else str(i))
+            sha = self._store(rec)
+            self._add(Entry(arc["source"] + "#rootcert[%d]" % i, arc["rel"] + "/_rootcert/" + name,
+                            "tzar", ["tzar"], sha, len(rec)))
+            rc.append({"index": i, "file": name, "sha256": sha, "size": len(rec)})
+        used = set()
+        for c in certs:
+            cn = [p.split("=", 1)[1] for p in c["subject"].split(", ") if p.startswith("CN=")]
+            cn = _safe(cn[0] if cn else c["serial"])
+            if cn in used:  # e.g. two RSA roots both named "root" on the 9820 generation
+                cn = "%s-%s" % (cn, c["serial"][-8:])
+            used.add(cn)
+            c["file"] = "derived/tzar/rootcerts/%s.der" % cn
+            self._add(Entry(arc["source"] + "#rootcert/" + cn, c["file"], "tzar", ["tzar"],
+                            self._store(c["der"]), len(c["der"]), "derived"))
+        if pol:
+            src = arc["source"] + "!" + pe[0].path
+            self._derived_json("derived/tzar/policydb.json", self.tee_policy, "tzar", src)
+            self._derived_text("derived/tzar/policydb.rules.txt", pol.rules_text(), "tzar", src)
+        services = parse_tzrc({e.path: e.data for e in arc["entries"] if e.path.endswith(".tzrc")})
         props = {}
-        for e in img.entries:
+        for e in arc["entries"]:
             if e.path.endswith(".prop"):
                 for line in e.data.decode("utf-8", "replace").splitlines():
                     if "=" in line and not line.startswith("#"):
                         k, v = line.split("=", 1)
                         props[k.strip()] = v.strip()
+        kernel = self._teegris_kernel()
         summary = {
-            "build_id": img.build_id, "archive_size": img.archive_size,
-            "compressed_size": img.compressed_size, "archive_version": hex(img.version),
-            "file_count": len(img.entries), "signer_block_offset": img.signer_offset,
+            "source": arc["source"], "build_id": arc["build_id"], "archive_version": hex(arc["version"]),
+            "compressed_size": arc["compressed_size"], "file_count": len(arc["entries"]),
+            "signer_block_offset": arc["signer_offset"], "kernel_offset": arc.get("kernel_offset"),
+            "container_verified_by": arc["verified_by"],
             "files": entries, "rootcert_records": rc,
-            "root_certificates": [{k: c[k] for k in ("subject", "serial", "not_before", "not_after",
-                                                     "curve", "self_signed_ok", "der_sha256")} for c in certs],
-            "services": services, "properties": props,
+            "root_certificates": [{k: c[k] for k in ("subject", "serial", "not_before", "not_after", "key_alg",
+                                                     "curve", "self_signed_ok", "origin", "file")}
+                                  for c in certs],
+            "policy": "decoded" if pol else "no policydb.bin in this generation's startup archive",
+            "services": services, "properties": props, "teegris_kernel": kernel,
         }
-        self._derived_json("derived/tzar/tzar.json", summary, "tzar", "BL:tzar.img")
-        ok = all(c["self_signed_ok"] for c in certs) and pol_out is not None and pol_out["complete"]
-        self.report["stages"]["tzar"] = {"ok": ok, "files": len(img.entries), "build_id": img.build_id,
-                                         "root_certificates": len(certs),
-                                         "policy_complete": bool(pol_out and pol_out["complete"]),
-                                         "services": len(services), "seconds": round(time.time() - t, 2)}
-        if img.build_id and self.build and img.build_id != self.build:
-            self.report["warnings"].append("tzar build id %s != package build %s" % (img.build_id, self.build))
-        self.log("tzar: %d files, %d root certs, policy %s" % (
-            len(img.entries), len(certs), "decoded" if pol_out and pol_out["complete"] else "NOT decoded"))
+        self._derived_json("derived/tzar/tzar.json", summary, "tzar", arc["source"])
+        ok = bool(certs) and all(c["self_signed_ok"] for c in certs) and (pol is None or pol.complete) \
+            and (arc["verified_by"] is None or arc["verified_by"]["ok"]) \
+            and (kernel is None or kernel.get("verified_by") is None or kernel["verified_by"]["ok"])
+        self.report["stages"]["tzar"] = {
+            "ok": ok, "source": arc["source"], "files": len(arc["entries"]), "build_id": arc["build_id"],
+            "root_certificates": len(certs), "policy_complete": bool(pol and pol.complete),
+            "policy_present": pol is not None, "services": len(services),
+            "container_verified_by": arc["verified_by"],
+            "teegris_kernel": {k: kernel[k] for k in ("path", "size", "verified_by", "embedded_files")}
+            if kernel else None, "seconds": round(time.time() - t, 2)}
+        if not ok:
+            self.report["errors"].append("TEEGRIS stage verification failed")
+        if arc["build_id"] and self.build and arc["build_id"] != self.build:
+            self.report["warnings"].append("tzar build id %s != package build %s" % (arc["build_id"], self.build))
+        self.log("teegris: %d archive files from %s, %d root certs, policy %s%s" % (
+            len(arc["entries"]), arc["source"], len(certs),
+            "decoded" if pol and pol.complete else "absent" if pol is None else "NOT decoded",
+            ", plaintext kernel %d bytes" % kernel["size"] if kernel else ""))
+
+    def _teegris_kernel(self) -> Optional[dict]:
+        """Exynos 9820 era: TEEGRIS ships in the clear inside sboot.bin. Extract it and the
+        small file container it embeds (bin/startup_loader)."""
+        bl = self.pkgs.get("BL")
+        if not bl or not bl.member("sboot.bin"):
+            return None
+        data, _ = self.member_bytes("BL", "sboot.bin")
+        from exynos_sboot.extract import analyze
+        sha = self._store(data)
+        layout = analyze(self.cache.object_path(sha))
+        imgs = [i for i in layout.images if i.extras.get("kind") == "teegris" or i.name == "teegris"]
+        if not imgs:
+            return None
+        img = imgs[0]
+        body = img.payload(data, trim=False)  # keep trailing zeros: the embedded ELF ends in them
+        verified = self._verify_member("BL", "sboot.bin", "bootloader", data)
+        ksha = self._store(body)
+        rel = "fs/BL/sboot.bin!teegris.bin"
+        self._add(Entry("BL:sboot.bin!teegris", rel, "tzar", ["tzar"], ksha, len(body)))
+        out = {"path": rel, "size": len(body), "slot": [hex(img.start), hex(img.end)],
+               "verified_by": verified, "embedded_files": []}
+        chest = tzar.find_chest(body)
+        if chest:
+            off, ents = chest
+            out["container_offset"] = hex(off)
+            for e in ents:
+                path = "/" + e.path.lstrip("/")
+                s = self._store(e.data)
+                self._add(Entry("BL:sboot.bin!teegris!" + path, rel + "!" + _safe(path), "tzar", ["tzar"],
+                                s, len(e.data)))
+                out["embedded_files"].append({"path": path, "size": len(e.data), "sha256": s})
+        return out
 
     def _derived_json(self, rel: str, obj, part: str, source: str) -> None:
         data = (json.dumps(obj, indent=1, sort_keys=True, default=str) + "\n").encode()
@@ -337,27 +437,18 @@ class Run:
                 f.seek(m.offset)
                 src = lz4.iter_decompress(f, m.size) if m.compressed else _iter_file(f, m.size)
                 lp = super_split.split(src, sdir)
-            verify = {}
-            for p in lp["partitions"]:
-                if not p.get("image"):
-                    continue
-                d = descs.get(p["name"])
-                if not d:
-                    verify[p["name"]] = {"ok": None, "note": "no vbmeta descriptor"}
-                    continue
-                self.log("super: verifying %s against vbmeta %s" % (p["name"], "hashtree" if "root_digest" in d else "hash"))
-                r = avb.verify_image(os.path.join(sdir, p["image"]), d)
-                verify[p["name"]] = {"ok": r["ok"], "method": r["method"],
-                                     "digest": d.get("root_digest") or d.get("digest")}
-            done = {"lp": lp, "verify": verify, "seconds": round(time.time() - t, 1)}
+            done = {"lp": lp, "seconds": round(time.time() - t, 1)}
+        if done.get("verify_version") != VERIFY_VERSION:
+            done["verify"] = {p["name"]: self._verify_partition(p["name"], os.path.join(sdir, p["image"]), descs)
+                              for p in done["lp"]["partitions"] if p.get("image")}
+            done["verify_version"] = VERIFY_VERSION
             self.cache.stage_finish("super", key, done)
-        bad = [n for n, v in done["verify"].items() if v["ok"] is False]
-        if bad:
-            self.report["errors"].append("partition images fail AVB verification: %s" % ", ".join(bad))
+        self._report_verify(done["verify"])
         self.report["stages"]["super"] = {"cache_dir": sdir, "verify": done["verify"],
                                           "partitions": [{k: p[k] for k in ("name", "size", "image")}
                                                          for p in done["lp"]["partitions"]]}
         imgs = {p["name"]: os.path.join(sdir, p["image"]) for p in done["lp"]["partitions"] if p.get("image")}
+        self.part_src.update({n: "AP:super.img:" + n for n in imgs})
         self.partition_ids = {n: (done["verify"].get(n) or {}).get("digest") or key + ":" + n for n in imgs}
         return imgs
 
@@ -380,7 +471,7 @@ class Run:
             self.log("%s: %d entries (cached selection)" % (name, len(memo["entries"])))
             return
         t = time.time()
-        fs = erofs.open_image(image)
+        fs = open_fs(image)
         found: List[Entry] = []
         apex_stats = []
         for path, ino in fs.walk():
@@ -405,11 +496,11 @@ class Run:
         self.cache.memo_set(memo_key, {"entries": [e.to_json() for e in found], "stats": stats})
         self.cache.commit()
         self.report["stages"].setdefault("partitions", {})[name] = stats
-        self.log("%s: %d entries from EROFS, %d APEX payloads (%.1fs)" % (
-            name, len(found), len(apex_stats), time.time() - t))
+        self.log("%s: %d entries from %s, %d APEX payloads (%.1fs)" % (
+            name, len(found), type(fs).__name__, len(apex_stats), time.time() - t))
 
     def _fs_entry(self, fs, ino, part: str, path: str, cats: List[str], chain: str = "") -> Entry:
-        src = "AP:super.img:%s!%s%s" % (part, chain, path)
+        src = "%s!%s%s" % (self.part_src.get(part, "AP:super.img:" + part), chain, path)
         rel = "fs/%s%s%s" % (part, _safe(chain), _safe(path))
         xa = fs.xattrs(ino)
         meta = {"mode": oct(ino.mode & 0o7777), "uid": ino.uid, "gid": ino.gid}
@@ -542,12 +633,14 @@ class Run:
                 if e.partition == part and e.source.endswith("!" + path):
                     return self.cache.read(e.sha256)
             if part in images:
-                fs = erofs.open_image(images[part])
+                fs = open_fs(images[part])
                 ino = fs.lookup(path)
                 if ino and ino.is_reg():
                     return fs.read_data(ino)
             return None
 
+        # precompiled_sepolicy lives on odm (Android 13+ Samsung) or on vendor (older devices)
+        pre_part = "odm" if content("odm", "/etc/selinux/precompiled_sepolicy") is not None else "vendor"
         vers = content("vendor", "/etc/selinux/plat_sepolicy_vers.txt")
         vver = vers.decode().strip() if vers else None
         # The build writes <x>_sepolicy_and_mapping.sha256 = sha256(<x>_sepolicy.cil +
@@ -564,6 +657,10 @@ class Run:
             a = content("system", sel + cil)
             b = content("system", sel + mapping % pver) if pver else None
             shipped = content("system", sel + sys_hash)
+            if a is None and shipped is None:
+                checks.append({"check": "%s sha256" % label, "ok": None, "severity": "info",
+                               "note": "no %s policy in this firmware" % label})
+                continue
             if a is None or b is None or shipped is None:
                 checks.append({"check": "%s sha256" % label, "ok": None, "severity": "error",
                                "note": "inputs missing"})
@@ -572,16 +669,17 @@ class Run:
             checks.append({"check": "system %s == sha256(%s + %s)" % (sys_hash, cil, mapping % pver),
                            "ok": got == shipped.decode().strip(), "severity": "error",
                            "computed": got, "expected": shipped.decode().strip()})
-            pre_hash = content("odm", "/etc/selinux/" + odm_hash)
+            pre_hash = content(pre_part, "/etc/selinux/" + odm_hash)
             if pre_hash is not None:
                 same = pre_hash.decode().strip() == shipped.decode().strip()
                 checks.append({
-                    "check": "odm %s == system %s" % (odm_hash, sys_hash), "ok": same, "severity": "info",
+                    "check": "%s %s == system %s" % (pre_part, odm_hash, sys_hash), "ok": same, "severity": "info",
                     "meaning": "precompiled_sepolicy is used as-is at boot" if same else
                     "precompiled_sepolicy was built against a different %s policy; init will "
                     "compile the SELinux policy from CIL on the device at boot" % label})
         checks += self._label_checks(images, content)
-        pre = content("odm", "/etc/selinux/precompiled_sepolicy")
+        pre = content(pre_part, "/etc/selinux/precompiled_sepolicy")
+        pre_src = self.part_src.get(pre_part, "AP:" + pre_part) + "!/etc/selinux/precompiled_sepolicy"
         summary = {"vendor_platform_version": vver, "checks": checks,
                    "files": sorted(e.source for e in files)}
         if pre:
@@ -589,11 +687,10 @@ class Run:
             d = p.to_dict(rules=False)
             summary["precompiled_sepolicy"] = {k: d[k] for k in ("target", "version", "mls", "complete",
                                                                  "counts", "rule_counts") if k in d}
-            self._derived_text("derived/sepolicy/precompiled_sepolicy.rules.txt", p.rules_text(), "odm",
-                               "AP:super.img:odm!/etc/selinux/precompiled_sepolicy")
+            self._derived_text("derived/sepolicy/precompiled_sepolicy.rules.txt", p.rules_text(), pre_part,
+                               pre_src)
             self._derived_json("derived/sepolicy/precompiled_sepolicy.json",
-                               {k: v for k, v in d.items() if k != "rules"}, "odm",
-                               "AP:super.img:odm!/etc/selinux/precompiled_sepolicy")
+                               {k: v for k, v in d.items() if k != "rules"}, pre_part, pre_src)
         self._derived_json("derived/sepolicy/summary.json", summary, "sepolicy", "sepolicy")
         self.report["stages"]["sepolicy"] = {"files": len(files), "checks": checks,
                                              "precompiled_complete": (summary.get("precompiled_sepolicy") or {}).get("complete")}
@@ -609,7 +706,7 @@ class Run:
         """Newest mapping/<ver>.cil on system (YYYYMM versions sort after NN.0 ones)."""
         if "system" not in images:
             return None
-        fs = erofs.open_image(images["system"])
+        fs = open_fs(images["system"])
         d = fs.lookup("/system/etc/selinux/mapping")
         if not d:
             return None
@@ -638,7 +735,7 @@ class Run:
         for part in ("vendor", "odm"):
             if part not in images:
                 continue
-            fs = erofs.open_image(images[part])
+            fs = open_fs(images[part])
             total = 0
             mism = []
             for path, ino in fs.walk():
@@ -726,22 +823,22 @@ class Run:
     # ---- driver --------------------------------------------------------------------------
     def run(self) -> dict:
         self.load_packages()
-        if "tzar" in self.cats or "trustlets" in self.cats:
-            # trustlet chains are verified against tzar's root certificates
-            if "BL" in self.pkgs:
-                if "tzar" not in self.cats:
-                    self._tzar_roots_only()
-                else:
-                    self.do_tzar()
-            elif "tzar" in self.cats:
-                self.report["errors"].append("BL package not found; tzar skipped")
         need = set()
         for c in self.cats:
             need |= PARTITIONS_FOR.get(c, set())
+        # vbmeta first: it also covers BL/AP members used by the TEEGRIS stage (boot, bootloader)
+        self.vb_descs = self.load_vbmeta() if "AP" in self.pkgs else {}
+        if "tzar" in self.cats:
+            self.do_teegris()
+        elif "trustlets" in self.cats:
+            self.do_teegris(register_only=True)  # root certificates for trustlet chains
         images: Dict[str, str] = {}
         if need:
-            descs = self.load_vbmeta()
-            images = self.do_super(descs)
+            ap = self.pkgs.get("AP")
+            if ap and ap.member("super.img"):
+                images = self.do_super(self.vb_descs)
+            else:
+                images = self.do_images(self.vb_descs, need)
             for name in ("vendor", "odm", "system", "product"):
                 if name in need and name in images:
                     self.do_partition(name, images[name])
@@ -753,26 +850,85 @@ class Run:
         self.write_outputs()
         return self.report
 
-    def _tzar_roots_only(self) -> None:
-        data, _ = self.member_bytes("BL", "tzar.img")
-        img = tzar.parse_image(data)
-        certs = []
-        for rec in img.extra_records:
-            for m in re.finditer(rb"\x30\x82", rec):
-                try:
-                    ln = ecdsa.der_total_len(rec, m.start())
-                    c = ecdsa.parse_cert(rec[m.start():m.start() + ln])
-                except Exception:
-                    continue
-                if ecdsa.verify_cert_sig(c, c["public_key"], c["curve"]):
-                    certs.append(c)
-        trustlet.register_roots(certs)
-        pe = [e for e in img.entries if e.path == "/etc/policydb.bin"]
-        if pe:
-            self.tee_policy = sepolicy_bin.Policy(pe[0].data).to_dict()
+    def _verify_partition(self, name: str, path: str, descs: Dict[str, dict]) -> dict:
+        d = descs.get(name)
+        if not d:
+            # fall back to the vbmeta embedded in the image itself (AVB footer)
+            vb = avb.vbmeta_from_image(path)
+            cand = [x for x in (vb.hashtrees() + vb.hashes() if vb else []) if x["partition"] == name]
+            if not cand:
+                return {"ok": None, "note": "no vbmeta descriptor"}
+            d = cand[0]
+        self.log("%s: verifying against vbmeta %s" % (name, "hashtree" if "root_digest" in d else "hash"))
+        r = avb.verify_image(path, d)
+        v = {"ok": r["ok"], "method": r["method"], "digest": d.get("root_digest") or d.get("digest")}
+        for k in ("fec_corrected_blocks", "note", "fec"):
+            if k in r:
+                v[k] = r[k]
+        return v
+
+    def _report_verify(self, verify: Dict[str, dict]) -> None:
+        bad = [n for n, v in verify.items() if v["ok"] is False]
+        if bad:
+            self.report["errors"].append("partition images fail AVB verification: %s" % ", ".join(bad))
+        for n, v in verify.items():
+            if v.get("fec_corrected_blocks"):
+                self.report["warnings"].append(
+                    "%s: image matches the signed hash tree except %d block(s) that the image's own "
+                    "FEC restores (Samsung header stamped after verity generation): %s"
+                    % (n, len(v["fec_corrected_blocks"]), v["fec_corrected_blocks"]))
+
+    def do_images(self, descs: Dict[str, dict], need) -> Dict[str, str]:
+        """Pre-dynamic-partition firmware: system.img, vendor.img, ... ship as separate members."""
+        ap = self.pkgs.get("AP")
+        if not ap:
+            raise PipelineError("AP package not found")
+        images = {}
+        verify = {}
+        self.partition_ids = {}
+        for name in ("system", "vendor", "product", "odm"):
+            m = ap.member(name + ".img")
+            if not m or (name not in need and name != "system"):
+                continue
+            key = file_fingerprint(ap.path, m.name, m.offset, m.size)
+            path = os.path.join(self.cache.stage_dir("img", key), name + ".img")
+            done = self.cache.stage_done("img", key)
+            if not (done and os.path.exists(path)):
+                t = time.time()
+                self.log("%s: expanding %s (%.1f GiB compressed)" % (name, m.name, m.size / 2 ** 30))
+                self.cache.stage_reset("img", key)
+                with open(ap.path, "rb") as f:
+                    f.seek(m.offset)
+                    src = lz4.iter_decompress(f, m.size) if m.compressed else _iter_file(f, m.size)
+                    info = super_split.expand(src, path)
+                done = {"image": info, "seconds": round(time.time() - t, 1)}
+            else:
+                self.log("%s: cached (%s)" % (name, path))
+            if done.get("verify_version") != VERIFY_VERSION:
+                done["verify"] = self._verify_partition(name, path, descs)
+                done["verify_version"] = VERIFY_VERSION
+                self.cache.stage_finish("img", key, done)
+            images[name] = path
+            self.part_src[name] = "AP:%s.img" % name
+            verify[name] = done["verify"]
+            self.partition_ids[name] = done["verify"].get("digest") or key
+        self._report_verify(verify)
+        self.report["stages"]["images"] = {"verify": verify, "images": images}
+        return images
 
 
 # ---- helpers ---------------------------------------------------------------------------------
+
+def open_fs(path: str):
+    """Open a partition image as EROFS or ext4, whichever magic it carries."""
+    with open(path, "rb") as f:
+        sb = f.read(2048)
+    if len(sb) >= 1028 and int.from_bytes(sb[1024:1028], "little") == erofs.MAGIC:
+        return erofs.open_image(path)
+    if len(sb) >= 1024 + 0x3A and int.from_bytes(sb[1024 + 0x38:1024 + 0x3A], "little") == ext4.MAGIC:
+        return ext4.Ext4(open(path, "rb"))
+    raise PipelineError("%s: neither EROFS nor ext4" % path)
+
 
 def _iter_file(f, n: int, chunk: int = 8 << 20) -> Iterator[bytes]:
     while n:
