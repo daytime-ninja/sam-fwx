@@ -21,7 +21,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from . import classify
+from . import classify, elfwrap
 from .footer import (
     FOOTER_SIZE,
     AvbInfo,
@@ -348,8 +348,14 @@ def analyze(path: str) -> Layout:
 
 
 def extract(path: str, outdir: str, keep_footer: bool = False,
-            sub_images: bool = True, demangle_sig: bool = False, trim: bool = True) -> Layout:
+            sub_images: bool = True, demangle_sig: bool = False, trim: bool = True,
+            elf: bool = False) -> Layout:
     """Analyze ``path`` and write every image (and optional extras) to ``outdir``.
+
+    ``elf`` also writes ``NAME.elf`` next to every code image whose load address
+    can be established from the image itself (see :mod:`exynos_sboot.elfwrap`),
+    ready to open in a disassembler.  Tables, device trees and encrypted
+    containers have no such address and get no ELF.
 
     ``trim`` (default) drops the zero padding between the last non-zero byte and the
     footer, so a 2 MiB partition slot holding a 13 KiB plug-in yields a 13 KiB file.
@@ -373,6 +379,21 @@ def extract(path: str, outdir: str, keep_footer: bool = False,
             "sha256": hashlib.sha256(blob).hexdigest(), "desc": desc,
         })
 
+    def _write_elf(name: str, kind: str, blob: bytes, off: int, load=None):
+        if not elf:
+            return None
+        wrapped = elfwrap.wrap(kind, blob, load)
+        if not wrapped:
+            return None
+        image, info = wrapped
+        _write(name + ".elf", image, off + info["skip"],
+               "%s wrapped as ELF%d at 0x%x" % (name, info["bits"], info["base"]))
+        files[-1].update({
+            "load_base": "0x%x" % info["base"], "entry": "0x%x" % info["entry"],
+            "base_from": info["method"],
+        })
+        return files[-1]
+
     stem = os.path.splitext(os.path.basename(path))[0]
     if layout.avb:
         a = layout.avb
@@ -393,10 +414,15 @@ def extract(path: str, outdir: str, keep_footer: bool = False,
                 _write(img.name + ".sig.raw", demangle_signature(data, img.footer.offset),
                        img.footer.offset + 0x68, "de-mangled raw signature bytes")
         kind = img.extras.get("kind", img.name)
+        if kind != "bl1_epbl":  # that slot holds two images with two bases; see below
+            _write_elf(img.name, kind, img.payload(data, False, trim), img.start,
+                       img.extras.get("load"))
         if sub_images and kind == "bl2":
             for sname, soff, sblob, sdesc in classify.carve_bl2_subimages(
                     data[img.start:img.data_end], img.start):
                 _write(sname, sblob, soff, sdesc)
+                if sname == "bl2_acpm_fw.bin":
+                    _write_elf("bl2_acpm_fw", "acpm_fw", sblob, soff)
         if sub_images and kind == "bl1_epbl":
             body = data[img.start:img.content_end]
             e = classify.find_epbl_in_slot(body)
@@ -405,6 +431,8 @@ def extract(path: str, outdir: str, keep_footer: bool = False,
                        "BL1 first loader (loads/receives EPBL), carved from the first slot")
                 _write("epbl.bin", body[e:], img.start + e,
                        "EPBL carved from the first slot (encrypted body after the self-decrypt block)")
+                _write_elf("bl1", "bl1", body[:e].rstrip(b"\0") or body[:e], img.start)
+                _write_elf("epbl", "epbl", body[e:], img.start + e)
 
     with open(os.path.join(outdir, "layout.json"), "w") as f:
         json.dump(manifest, f, indent=2)

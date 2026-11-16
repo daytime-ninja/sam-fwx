@@ -94,6 +94,7 @@ exynos-sboot sboot.bin --no-sub        # do not carve ECT / ACPM out of BL2
 exynos-sboot sboot.bin --demangle-sig  # also write de-mangled raw signature bytes
 exynos-sboot harx.bin -o harx_out      # any other signed BL partition works the same
 exynos-sboot dtp.bin --no-trim         # keep the zero padding (exact signed payload)
+exynos-sboot sboot.bin --elf           # also write NAME.elf at the real load address
 ```
 
 Images are written trimmed to their last non-zero byte by default. Partition
@@ -178,6 +179,42 @@ BL2 hard-codes block `0xF1` for the bootloader and `0xF1 - 4` for the policy
 overlay, and the bootloader reads `0x80000` bytes from block `0x551` and checks
 the SMAP magic. All three match the footer-derived boundaries.
 
+## ELF files for a disassembler
+
+`--elf` writes `NAME.elf` next to every code image: a minimal ELF with one
+read/write/execute segment mapped at the address the image runs from, so IDA,
+Ghidra and Binary Ninja resolve its absolute pointers without a manual rebase.
+The ACPM firmware becomes a 32-bit ARM ELF with a Thumb entry point; everything
+else is AArch64.
+
+The address is never looked up per SoC. It is taken from the image:
+
+| Image | Where the address comes from |
+|---|---|
+| `el3_mon` | its own load descriptor; entry is `base + 0x20`, after the header |
+| `dtp` (`PLUG-IN-SIP`) | the segment table in its header |
+| `bl2_acpm_fw` | the Cortex-M vector table (stack pointer and reset vector), mapped at 0 |
+| `bootloader`, `bl2`, `harx`, `teegris`, `uh`, `fld` | pointer vote: stored absolute pointers must land on the image's own strings and function entries, and only the true base makes them agree |
+| `bl1` | pointer vote on jump-table targets, since early-boot code has no prologues |
+| `epbl` | pointer vote, else the pointers to its firmware build strings, else the literal holding its own entry address |
+
+A base is written only when the evidence is decisive. Tables, device trees and
+encrypted containers (`smap`, `dpm`, `ect`, `ssp`, `tzsw`, `ldfw`) get no ELF.
+Each ELF is listed in `layout.json` with `load_base`, `entry` and `base_from`.
+
+Bases found on the reference images:
+
+| Image | Exynos 1380 (A35) | Exynos 2200 (S22) | Exynos 990 (S20) | Exynos 9820 (S10) |
+|---|---|---|---|---|
+| `bl1` | in `fld.bin`, `0x02022000` | in `fld.bin` | `0x02022000` | `0x02022000` |
+| `epbl` | `0x02027000` | `0x02025000` | `0x02026000` | `0x02026000` |
+| `bl2` | `0x02200000` | `0x02500000` | `0x15600000` | `0x02100000` |
+| `bootloader` | `0xf4800000` | `0xf4800000` | `0xf8800000` | `0x8f000000` |
+| `el3_mon` | `0xbff80000` | `0xbff80000` | `0xbfe80000` | `0xbff80000` |
+| `teegris` | encrypted | encrypted | encrypted | `0xfffffffff0000000` |
+
+H-Arx links at `0xc0000000` and its DRM plug-in at `0xc2800000` on the A35.
+
 ## Library use
 
 ```python
@@ -193,8 +230,8 @@ extract("sboot.bin", "out")   # writes files + layout.json
 ## Analysing the bootloader
 
 The S-Boot bootloader is position-dependent AArch64. On Exynos 1380 it links
-at `0xf4800000` (verified by resolving thousands of string pointers). Load
-`bootloader.bin` in your disassembler as ARM64 little-endian at that base.
+at `0xf4800000` (verified by resolving thousands of string pointers). Open
+`bootloader.elf` from `--elf`, or load `bootloader.bin` as ARM64 little-endian at that base.
 Other SoCs may use a different base; check `layout.json` and the pointer
 targets if strings do not resolve.
 

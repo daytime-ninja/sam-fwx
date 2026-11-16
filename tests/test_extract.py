@@ -338,3 +338,106 @@ def test_footer_lookalikes_are_rejected():
     junk3 = bytearray(0x3000)
     junk3[0x2000 - FOOTER_SIZE:0x2000] = footer(0, b"\x0c\x78\x9d\x9d", 0x0B)
     assert find_footers(bytes(junk3)) == [0x2000 - FOOTER_SIZE]
+
+
+# --------------------------------------------------------------------------- ELF wrapping
+
+def _synthetic_code(base, n_funcs=24, n_strings=24):
+    """AArch64-looking image: prologues, strings, and absolute pointer tables to both."""
+    import random
+    rnd = random.Random(7)
+    blob = bytearray()
+    funcs, strs = [], []
+    for _ in range(n_funcs):
+        funcs.append(len(blob))
+        blob += struct.pack("<I", 0xA9BF7BFD)                    # stp x29, x30, [sp, #-16]!
+        for _ in range(rnd.randrange(3, 40)):
+            blob += struct.pack("<I", 0xD503201F)                # nop
+        blob += struct.pack("<I", 0xD65F03C0)                    # ret
+    for i in range(n_strings):
+        strs.append(len(blob))
+        blob += (b"message number %d " % i) + b"x" * rnd.randrange(1, 30) + b"\0"
+    blob += b"\0" * (-len(blob) % 8)
+    for off in funcs + strs:
+        blob += struct.pack("<Q", base + off)
+    return bytes(blob)
+
+
+@pytest.mark.parametrize("base", [0xF4800000, 0x02200000, 0xFFFFFFFFF0000000])
+def test_elf_base_found_by_pointer_vote(base):
+    from exynos_sboot import elfwrap
+    info = elfwrap.locate("bootloader", _synthetic_code(base))
+    assert info and info["base"] == base and info["entry"] == base and info["bits"] == 64
+
+
+def test_elf_header_fields():
+    from exynos_sboot import elfwrap
+    blob = _synthetic_code(0x8F000000)
+    elf, info = elfwrap.wrap("bootloader", blob)
+    assert elf[:6] == b"\x7fELF\x02\x01"
+    e_type, e_machine = struct.unpack_from("<HH", elf, 16)
+    e_entry, e_phoff = struct.unpack_from("<QQ", elf, 24)
+    assert (e_type, e_machine, e_entry, e_phoff) == (2, 183, 0x8F000000, 64)
+    p_type, p_flags, p_off, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from("<IIQQQQQQ", elf, 64)
+    assert (p_type, p_flags, p_vaddr, p_filesz, p_memsz) == (1, 7, 0x8F000000, len(blob), len(blob))
+    assert elf[p_off:p_off + p_filesz] == blob
+
+
+def test_elf_acpm_vector_table_with_leading_padding():
+    from exynos_sboot import elfwrap
+    fw = struct.pack("<4I", 0x9000, 0x81, 0x13A1, 0xB5) + b"\x00\xbf" * 0x1000
+    elf, info = elfwrap.wrap("acpm_fw", b"\0" * 0xC00 + fw)
+    assert (info["bits"], info["base"], info["entry"], info["skip"]) == (32, 0, 0x81, 0xC00)
+    assert elf[4] == 1 and struct.unpack_from("<H", elf, 18)[0] == 40       # ELF32, EM_ARM
+    assert struct.unpack_from("<I", elf, 24)[0] == 0x81                     # Thumb entry
+    assert elf[0x1000:0x1010] == fw[:16]
+
+
+def test_elf_plugin_header_and_el3_descriptor():
+    from exynos_sboot import elfwrap
+    dtp = b"PLUG-IN-SIP\0" + struct.pack("<I", 0xD503201F) + struct.pack("<Q", 0xC2800000) + b"\0" * 64
+    info = elfwrap.locate("dtp", dtp)
+    assert (info["base"], info["entry"]) == (0xC2800000, 0xC280000C)
+    info = elfwrap.locate("el3_mon", b"\0" * 0x100, {"ida_base": "0xbff80000"})
+    assert (info["base"], info["entry"]) == (0xBFF80000, 0xBFF80020)
+
+
+def test_elf_epbl_fallbacks():
+    from exynos_sboot import elfwrap
+    # two build strings, each referenced by one absolute pointer
+    body = bytearray(b"\x98\0\0\0" + b"\0" * 4 + b"daeh" + b"\0" * 4 + struct.pack("<I", 0xD503201F) * 60)
+    s1 = len(body); body += b"v2.6(release):abc\0"
+    body += b"\0" * (-len(body) % 8)
+    s2 = len(body); body += b"Built : 12:00:00, Jan  1 2026\0"
+    body += b"\0" * (-len(body) % 8)
+    body += struct.pack("<QQ", 0x02027000 + s1, 0x02027000 + s2)
+    info = elfwrap.locate("epbl", bytes(body))
+    assert (info["base"], info["entry"]) == (0x02027000, 0x02027010)
+    # no strings at all: LDR X1, =entry ; the literal ends in the entry offset 0x10
+    code = b"\0" * 16 + struct.pack("<I", 0x58000081) + struct.pack("<I", 0xD65F03C0) * 3
+    code += struct.pack("<Q", 0x02026010) + b"\0" * 64
+    info = elfwrap.locate("epbl", code)
+    assert (info["base"], info["entry"]) == (0x02026000, 0x02026010)
+
+
+def test_elf_not_guessed_for_data():
+    import hashlib as _h
+    from exynos_sboot import elfwrap
+    noise = b"".join(_h.sha256(bytes([i, j])).digest() for i in range(64) for j in range(16))
+    assert elfwrap.locate("ssp", noise) is None
+    assert elfwrap.locate("smap", b"\0" * 0x4000) is None
+    assert elfwrap.locate("acpm_fw", noise) is None
+
+
+def test_extract_elf_option(image_path, tmp_path):
+    out = tmp_path / "o"
+    layout = extract(image_path, str(out), elf=True)
+    files = {f["file"]: f for f in layout._manifest["files"]}
+    assert "el3_mon.elf" in files and files["el3_mon.elf"]["base_from"] == "EL3 monitor load descriptor"
+    elf = (out / "el3_mon.elf").read_bytes()
+    assert elf[:4] == b"\x7fELF"
+    assert elf[0x1000:] == (out / "el3_mon.bin").read_bytes()
+    # without the option nothing changes
+    out2 = tmp_path / "p"
+    extract(image_path, str(out2))
+    assert not list(out2.glob("*.elf"))

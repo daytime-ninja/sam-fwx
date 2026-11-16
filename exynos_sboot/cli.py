@@ -52,6 +52,9 @@ def main(argv=None) -> int:
                     help="also write de-mangled raw signature bytes (NAME.sig.raw)")
     ap.add_argument("--no-trim", action="store_true",
                     help="keep the zero padding after the content (write the exact signed payload)")
+    ap.add_argument("--elf", action="store_true",
+                    help="also write NAME.elf for each code image, mapped at the load "
+                         "address found in the image (open directly in IDA/Ghidra)")
     ap.add_argument("-V", "--version", action="version", version="%(prog)s " + __version__)
     args = ap.parse_args(argv)
 
@@ -63,7 +66,7 @@ def main(argv=None) -> int:
             outdir = args.outdir or (os.path.splitext(os.path.basename(args.sboot))[0] + "_extracted")
             layout = extract(args.sboot, outdir, keep_footer=args.keep_footer,
                              sub_images=not args.no_sub, demangle_sig=args.demangle_sig,
-                             trim=not args.no_trim)
+                             trim=not args.no_trim, elf=args.elf)
     except (ValueError, OSError) as e:
         print("error:", e, file=sys.stderr)
         return 2
@@ -75,6 +78,10 @@ def main(argv=None) -> int:
         if not args.list and not (args.json and not args.outdir):
             import os
             outdir = args.outdir or (os.path.splitext(os.path.basename(args.sboot))[0] + "_extracted")
+            for f in getattr(layout, "_manifest", {}).get("files", []):
+                if "load_base" in f:
+                    print("elf: %-18s base %-18s entry %-18s %s"
+                          % (f["file"], f["load_base"], f["entry"], f["base_from"]))
             print("\nwritten to %s/ (see layout.json)" % outdir)
     return 0
 

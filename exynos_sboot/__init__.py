@@ -2,7 +2,7 @@
 from .extract import Image, Layout, analyze, extract
 from .footer import AvbInfo, Footer, SignerBlock, demangle_signature, find_footers
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __all__ = [
     "analyze",
     "extract",
