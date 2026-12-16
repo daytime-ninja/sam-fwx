@@ -5,8 +5,73 @@ the extractor reads them. Every offset here was checked byte-for-byte against
 sample packages (Exynos 1380, 2200, 990 and 9820). Fields marked "unknown"
 are not interpreted.
 
-The per-image secure-boot footer, the EL3 monitor header and the `BiEn`
-container around TEEGRIS are described in the [README](../README.md).
+## Secure-boot footer
+
+Every signed image ends with a 0x210-byte footer:
+
+```
++0x00  u32   version (0x0a or 0x0b, differs per build)
++0x04  u32   constant (0x04)
++0x08  u32   key flag (two signing keys alternate between images)
++0x0c  u32   key id tag
++0x10  16 B  zero
++0x24  48 B  image digest (SHA-384 sized; keyed or derived, not a bare file hash)
++0x68  424 B signature, stored UTF-8 "mangled": bytes >= 0x80 were widened to
+             c2/c3 xx pairs at pack time
+```
+
+A trailing slot with no footer of its own (the SMAP table on the Exynos 1380,
+or the whole image in `uh.bin`) is covered by the partition-level footer.
+Where an AVB footer is present, it gives the exact signed payload size and the
+location of the embedded vbmeta.
+
+## EL3 monitor header
+
+`el3_mon.bin` is a Trusted Firmware-A BL31 with a small header of its own:
+
+```
++0x00  u32   size of the loaded image (0x18000 on the Exynos 1380)
++0x04  u32   offset of the load descriptor (0x37c)
++0x08  u32   unknown tag
++0x20        entry code
++0x210       "Built : ..." and the "v2.x(release):..." build string
+descriptor:
++0x00  u32   version (0x10000)
++0x04  u32   link/load base           0xbff80000
++0x08  u32   entry                    0xbff80000
++0x0c  u32   start of encrypted body  0xbff80580
++0x10  u32   end of image             0xbff98000
++0x14  32 B  digest field
++0x34  u32   address of the build string
+```
+
+The extractor reports these under `load` in `layout.json`. In the listing, the
+`enc` column is the exact ciphertext range and the `@` value is the load base.
+A short plaintext table follows the image inside the same flash slot and is
+reported as `trailer`.
+
+## TEEGRIS container (`BiEn`)
+
+From the Exynos 990 onward TEEGRIS ships in `tzsw.img` inside a small
+container the tool calls `BiEn` after its magic:
+
+```
++0x10  "BiEn"          magic
++0x14  u32 0x20190919  format tag
++0x18  char[8]         image name, "teegris"
++0x20  u32 1           version
++0x24  u32             SoC id (8835 = Exynos 1380, 9830 = Exynos 990, 9925 = Exynos 2200)
++0x28  u32 0x1000      header size = ciphertext offset
++0x2c  u32             total image size
++0x30  u32             ciphertext size
++0x34  u32             plaintext size (ciphertext minus 4 or 8 bytes of padding)
++0x40  80 B            opaque
++0x90  char[26]        build timestamp
+```
+
+Only the header page is readable. The fields are reported under `bien` in
+`layout.json`. On the Exynos 9820 family TEEGRIS sits inside `sboot.bin`
+without this container.
 
 ## Signer block
 
@@ -17,7 +82,7 @@ A 0x100-byte block placed exactly at the end of the signed payload. The
 +0x00  char[16] "SignerVer03"   (SignerVer01 and SignerVer02 on older builds)
 +0x10  char[16] signer build/serial, e.g. "113435942R"
 +0x20  char[32] build id, e.g. "A356EXXSBDZH1"
-...    date, project, key id, file name
+...    software version, date, project, key id, file name
 ```
 
 `sboot.bin` and `fld.bin` put a 0x20-byte `EVT00\nSM-xxxx` model prefix in
@@ -65,8 +130,8 @@ are not decoded.
 
 ## tzsw.img and ssp.img
 
-`tzsw.img` holds the TEEGRIS kernel inside the `BiEn` container (see the
-README). Its signed payload is 0x180000 bytes on the A35.
+`tzsw.img` holds the TEEGRIS kernel inside the `BiEn` container described
+above. Its signed payload is 0x180000 bytes on the A35.
 
 `ssp.img` is the firmware of the in-SoC secure processor. It has no signer
 block and no footer, and is ciphertext from the first page (u32 `0x2f0` at

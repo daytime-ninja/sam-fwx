@@ -1,6 +1,6 @@
-# exynos-fw: full-firmware extraction pipeline
+# Full-firmware extraction
 
-`exynos_fw` takes a Samsung Odin firmware directory (`BL_*.tar.md5`, `AP_*.tar.md5`, ...)
+`sam-fwx extract` takes a Samsung Odin firmware directory (`BL_*.tar.md5`, `AP_*.tar.md5`, ...)
 and produces a verified, cached, indexed tree of:
 
 | Category | What | Where it comes from |
@@ -11,9 +11,9 @@ and produces a verified, cached, indexed tree of:
 | `framework` | framework jars | system `/system/framework`, `/system/system_ext/framework`, product `/framework`, APEX `/javalib` (incl. compressed APEX) |
 | `sepolicy` | vendor-side SELinux policy | vendor and odm `/etc/selinux` |
 
-Pure Python 3.8+, standard library only. The `lz4` wheel is used as an optional
+Pure Python 3.10+, standard library only. The `lz4` wheel is used as an optional
 accelerator for the 7 GB `super.img.lz4` stream; the built-in LZ4 decoder produces
-identical bytes (tested) and is what the Rust port should mirror.
+identical bytes (tested).
 
 ## Commands
 
@@ -21,16 +21,18 @@ Every command prints one JSON document on stdout; progress goes to stderr.
 Exit codes: `0` verified, `1` finished but something failed verification, `2` usage/input error.
 
 ```bash
-python -m exynos_fw scan    D:/SAMFW.COM_SM-A356E_...            # packages and members, no extraction
-python -m exynos_fw extract D:/SAMFW.COM_SM-A356E_... -o D:/fwx_out --cache D:/fwx_cache [--only tzar,trustlets] [--verify-md5]
-python -m exynos_fw verify  D:/fwx_out                           # re-hash + re-validate every output file
-python -m exynos_fw ls      D:/fwx_out --category trustlets --type trustlet
-python -m exynos_fw ls      D:/fwx_out --invalid                  # anything that failed validation
-python -m exynos_fw show    D:/fwx_out 4b45594d5354               # full record (+ trustlet details) by suffix
-python -m exynos_fw cache   stats|find <pattern>|gc [--drop-stages] --cache D:/fwx_cache
+sam-fwx scan    firmware/                                   # packages and members, no extraction
+sam-fwx extract firmware/ -o out --cache cache [--only tzar,trustlets] [--verify-md5]
+sam-fwx verify  out                                         # re-hash + re-validate every output file
+sam-fwx ls      out --category trustlets --type trustlet
+sam-fwx ls      out --invalid                               # anything that failed validation
+sam-fwx show    out 4b45594d5354                            # full record (+ trustlet details) by suffix
+sam-fwx cache   stats|find <pattern>|gc [--drop-stages] --cache cache
 ```
 
-`EXYNOS_FW_CACHE` replaces `--cache`. The default cache is `<out>/../.exynos_fw_cache`.
+The JSON is indented when stdout is a terminal or `--pretty` is given.
+
+`SAM_FWX_CACHE` replaces `--cache`. The default cache is `<out>/../.sam_fwx_cache`.
 
 ## Output layout (`<out>/<build>/`)
 
@@ -144,25 +146,26 @@ clean on both images. All 1,736 vendor inode labels match `file_contexts`. Unlik
 the S10e's `precompiled_sepolicy` hashes match the shipped system policy, so it is loaded
 as-is at boot.
 
-## Module map (for the Rust port)
+## Modules
 
-| Module | Rust equivalent / crate |
+| Module | What it reads or does |
 |---|---|
-| `xxh.py`, `lz4.py` | own code (or `lz4_flex`) |
-| `tarmd5.py`, `sources.py` | `tar` + `md-5`, `zip` |
-| `sparse.py`, `lp.py`, `super_split.py`, `bootimg.py` | own code |
-| `fec.py` | own code (GF(2^8) Reed-Solomon, 2 roots) |
-| `avb.py` | own code; RSA via `num-bigint`, `sha2` |
-| `erofs.py`, `ext4.py` | own code |
-| `elf.py` | own code or `goblin` |
-| `ecdsa.py` (X.509, ECDSA P-256/384, RSA PKCS#1 v1.5 + PSS) | own code or `p256`, `rsa`, `x509-parser` |
-| `trustlet.py`, `tzar.py`, `sepolicy_bin.py`, `labels.py` | own code (`regex` for file_contexts) |
-| `validate.py` | `zip`, `adler`, `sha1`, `quick-xml` |
-| `cache.py` | `rusqlite` |
-| `pipeline.py`, `cli.py` | `clap`, `serde_json` |
+| `tarmd5.py`, `sources.py` | Odin `tar.md5` packages; firmware folders and download zips |
+| `xxh.py`, `lz4.py` | xxHash32; LZ4 frame and legacy decoder |
+| `sparse.py`, `lp.py`, `super_split.py` | Android sparse images; LP metadata; splitting `super.img` |
+| `bootimg.py` | Android boot image header |
+| `avb.py`, `fec.py` | vbmeta, RSA, dm-verity hash trees; Reed-Solomon FEC |
+| `erofs.py`, `ext4.py` | read-only filesystem readers |
+| `elf.py` | ELF headers, segments, sections, dynamic table |
+| `ecdsa.py` | X.509, ECDSA P-256/384, RSA PKCS#1 v1.5 and PSS verification |
+| `trustlet.py`, `tzar.py` | trusted-application containers; the TEEGRIS startup archive |
+| `sepolicy_bin.py`, `labels.py` | binary SELinux policies; `file_contexts` evaluation |
+| `validate.py` | per-file validators (ELF, zip, dex, CIL, XML, ...) |
+| `cache.py` | content-addressed cache with an SQLite index |
+| `pipeline.py`, `cli.py` | the extraction run and its commands |
 
 ## Not covered yet
 
 * Compressed EROFS layouts (Samsung ships uncompressed EROFS; the reader refuses rather than guesses).
-* Other BL images beyond tzar (handled by `exynos_sboot` for sboot and the signed partitions).
+* Other BL images beyond tzar (handled by `sam-fwx split` for sboot and the signed partitions).
 * CP (modem), CSC, boot/vendor_boot ramdisks, kernel modules.
