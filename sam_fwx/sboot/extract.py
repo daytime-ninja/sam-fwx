@@ -8,7 +8,7 @@ The layout is discovered, not hard-coded:
    pair is the partition-level signature; everything before it is sub-images.
 3. Each remaining footer terminates one sub-image. An image starts at the first
    non-zero 4 KiB block after the previous footer.
-4. Each region is named from its content (see :mod:`exynos_sboot.classify`).
+4. Each region is named from its content (see :mod:`sam_fwx.sboot.classify`).
 """
 from __future__ import annotations
 
@@ -259,10 +259,15 @@ def _mark_encrypted(data: bytes, img: Image) -> None:
             }
 
 
-def analyze(path: str) -> Layout:
-    """Parse ``path`` and return its :class:`Layout` without writing anything."""
-    with open(path, "rb") as f:
-        data = f.read()
+def analyze(path: str, data: Optional[bytes] = None) -> Layout:
+    """Parse ``path`` and return its :class:`Layout` without writing anything.
+
+    Pass ``data`` when the image is already in memory (for example after
+    decompressing an ``.lz4`` member); ``path`` then only supplies the name.
+    """
+    if data is None:
+        with open(path, "rb") as f:
+            data = f.read()
 
     layout = Layout(path=path, size=len(data))
 
@@ -349,11 +354,11 @@ def analyze(path: str) -> Layout:
 
 def extract(path: str, outdir: str, keep_footer: bool = False,
             sub_images: bool = True, demangle_sig: bool = False, trim: bool = True,
-            elf: bool = False) -> Layout:
+            elf: bool = False, data: Optional[bytes] = None) -> Layout:
     """Analyze ``path`` and write every image (and optional extras) to ``outdir``.
 
     ``elf`` also writes ``NAME.elf`` next to every code image whose load address
-    can be established from the image itself (see :mod:`exynos_sboot.elfwrap`),
+    can be established from the image itself (see :mod:`sam_fwx.sboot.elfwrap`),
     ready to open in a disassembler.  Tables, device trees and encrypted
     containers have no such address and get no ELF.
 
@@ -363,9 +368,10 @@ def extract(path: str, outdir: str, keep_footer: bool = False,
     """
     from .footer import demangle_signature
 
-    layout = analyze(path)
-    with open(path, "rb") as f:
-        data = f.read()
+    if data is None:
+        with open(path, "rb") as f:
+            data = f.read()
+    layout = analyze(path, data)
     os.makedirs(outdir, exist_ok=True)
 
     manifest = layout.to_dict()

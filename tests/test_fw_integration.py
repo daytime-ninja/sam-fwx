@@ -1,7 +1,7 @@
 """Integration checks against a real firmware extraction.
 
-Set EXYNOS_FW_OUT to an extraction directory (<out>/<build>) produced by
-``python -m exynos_fw extract``; the tests are skipped otherwise.
+Set SAM_FWX_OUT to an extraction directory (<out>/<build>) produced by
+``sam-fwx extract``; the tests are skipped otherwise.
 """
 import hashlib
 import json
@@ -9,9 +9,9 @@ import os
 
 import pytest
 
-OUT = os.environ.get("EXYNOS_FW_OUT")
+OUT = os.environ.get("SAM_FWX_OUT")
 pytestmark = pytest.mark.skipif(not OUT or not os.path.exists(os.path.join(OUT or "", "report.json")),
-                                reason="EXYNOS_FW_OUT not set to an extraction")
+                                reason="SAM_FWX_OUT not set to an extraction")
 
 
 def _report():

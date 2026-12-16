@@ -358,7 +358,7 @@ class Run:
         if not bl or not bl.member("sboot.bin"):
             return None
         data, _ = self.member_bytes("BL", "sboot.bin")
-        from exynos_sboot.extract import analyze
+        from ..sboot.extract import analyze
         sha = self._store(data)
         layout = analyze(self.cache.object_path(sha))
         imgs = [i for i in layout.images if i.extras.get("kind") == "teegris" or i.name == "teegris"]

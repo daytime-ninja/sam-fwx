@@ -1,7 +1,8 @@
-"""Script-friendly command line.
+"""The firmware commands of ``sam-fwx``: scan, extract, verify, ls, show, cache.
 
-Every command prints exactly one JSON document on stdout (``--pretty`` to indent);
-progress goes to stderr (silence with ``-q``). Exit codes:
+Every command prints exactly one JSON document on stdout (indented when stdout
+is a terminal or ``--pretty`` is given); progress goes to stderr (silence with
+``-q``). Exit codes:
 
     0  success, everything verified
     1  finished, but some verification failed (see "errors" / "invalid_files")
@@ -9,25 +10,25 @@ progress goes to stderr (silence with ``-q``). Exit codes:
 """
 from __future__ import annotations
 
-import argparse
+import functools
 import json
 import os
 import re
 import sys
 import time
 
-from . import __version__
 from .cache import Cache
 
 EXIT_OK, EXIT_VERIFY, EXIT_USAGE = 0, 1, 2
 
 
 def _default_cache(out: str) -> str:
-    return os.environ.get("EXYNOS_FW_CACHE") or os.path.join(os.path.dirname(os.path.abspath(out)) or ".",
-                                                               ".exynos_fw_cache")
+    return os.environ.get("SAM_FWX_CACHE") or os.path.join(os.path.dirname(os.path.abspath(out)) or ".",
+                                                               ".sam_fwx_cache")
 
 
 def _emit(obj, pretty: bool) -> None:
+    pretty = pretty or sys.stdout.isatty()
     s = json.dumps(obj, indent=1 if pretty else None, sort_keys=True, default=str)
     sys.stdout.write(s + "\n")
     sys.stdout.flush()
@@ -203,9 +204,9 @@ def cmd_show(a) -> int:
 
 
 def cmd_cache(a) -> int:
-    root = a.cache or os.environ.get("EXYNOS_FW_CACHE")
+    root = a.cache or os.environ.get("SAM_FWX_CACHE")
     if not root:
-        _emit({"error": "give --cache DIR or set EXYNOS_FW_CACHE"}, a.pretty)
+        _emit({"error": "give --cache DIR or set SAM_FWX_CACHE"}, a.pretty)
         return EXIT_USAGE
     c = Cache(root)
     if a.action == "stats":
@@ -220,40 +221,53 @@ def cmd_cache(a) -> int:
     return EXIT_OK
 
 
-def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="exynos-fw", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-V", "--version", action="version", version="%(prog)s " + __version__)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+def _guarded(fn):
+    """Keep the one-JSON-document contract even when a command fails."""
+    @functools.wraps(fn)
+    def run(a) -> int:
+        try:
+            return fn(a)
+        except (FileNotFoundError, NotADirectoryError, PermissionError) as e:
+            _emit({"error": str(e)}, getattr(a, "pretty", False))
+            return EXIT_USAGE
+        except Exception as e:
+            import traceback
+            _emit({"error": "%s: %s" % (type(e).__name__, e), "traceback": traceback.format_exc()},
+                  getattr(a, "pretty", False))
+            return EXIT_VERIFY
+    return run
 
+
+def add_commands(sub) -> None:
+    """Register the firmware commands on an argparse sub-parser collection."""
     def common(p):
         p.add_argument("--pretty", action="store_true", help="indent JSON output")
         p.add_argument("-q", "--quiet", action="store_true", help="no progress on stderr")
 
-    p = sub.add_parser("scan", help="list packages and members of a firmware directory (no extraction)")
+    p = sub.add_parser("scan", help="list the packages and members of a firmware folder (extracts nothing)")
     p.add_argument("firmware")
     common(p)
-    p.set_defaults(fn=cmd_scan)
+    p.set_defaults(fn=_guarded(cmd_scan))
 
-    p = sub.add_parser("extract", help="extract, verify and index the selected categories")
+    p = sub.add_parser("extract", help="extract trustlets, libraries, framework jars and policy, verifying each layer")
     p.add_argument("firmware", help="directory with the BL_/AP_/... .tar.md5 files")
     p.add_argument("-o", "--out", required=True, help="output root; results go to <out>/<build>")
     p.add_argument("--only", help="comma list of: tzar,trustlets,vendor-libs,framework,sepolicy (default all)")
-    p.add_argument("--cache", help="cache directory (default: $EXYNOS_FW_CACHE or <out>/../.exynos_fw_cache)")
+    p.add_argument("--cache", help="cache directory (default: $SAM_FWX_CACHE or <out>/../.sam_fwx_cache)")
     p.add_argument("--verify-md5", action="store_true", help="also check the Odin MD5 of the BL/AP tars")
     p.add_argument("--force", action="store_true", help="ignore selection/validation memos (objects are reused)")
     p.add_argument("--full", action="store_true", help="print the whole report instead of a summary")
     common(p)
-    p.set_defaults(fn=cmd_extract)
+    p.set_defaults(fn=_guarded(cmd_extract))
 
-    p = sub.add_parser("verify", help="re-hash and re-validate every file of an extraction")
+    p = sub.add_parser("verify", help="re-hash and re-check every file of an extraction")
     p.add_argument("out")
     p.add_argument("--category")
     p.add_argument("--hash-only", action="store_true")
     common(p)
-    p.set_defaults(fn=cmd_verify)
+    p.set_defaults(fn=_guarded(cmd_verify))
 
-    p = sub.add_parser("ls", help="query the manifest")
+    p = sub.add_parser("ls", help="query the manifest of an extraction")
     p.add_argument("out")
     p.add_argument("--category")
     p.add_argument("--type", help="elf, zip, trustlet, cil, contexts, selinux-policy, ...")
@@ -264,40 +278,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--long", action="store_true", help="full records")
     p.add_argument("--limit", type=int, default=0)
     common(p)
-    p.set_defaults(fn=cmd_ls)
+    p.set_defaults(fn=_guarded(cmd_ls))
 
-    p = sub.add_parser("show", help="full record(s) for a path or source (suffix match)")
+    p = sub.add_parser("show", help="print the full record of one extracted file (suffix match)")
     p.add_argument("out")
     p.add_argument("path")
     p.add_argument("--limit", type=int, default=20)
     common(p)
-    p.set_defaults(fn=cmd_show)
+    p.set_defaults(fn=_guarded(cmd_show))
 
-    p = sub.add_parser("cache", help="cache maintenance")
+    p = sub.add_parser("cache", help="inspect or clean the extraction cache")
     p.add_argument("action", choices=("stats", "gc", "find"))
     p.add_argument("pattern", nargs="?")
     p.add_argument("--cache")
     p.add_argument("--drop-stages", action="store_true", help="gc: also delete partition images")
     p.add_argument("--limit", type=int, default=0)
     common(p)
-    p.set_defaults(fn=cmd_cache)
-    return ap
-
-
-def main(argv=None) -> int:
-    ap = build_parser()
-    a = ap.parse_args(argv)
-    try:
-        return a.fn(a)
-    except (FileNotFoundError, NotADirectoryError, PermissionError) as e:
-        _emit({"error": str(e)}, getattr(a, "pretty", False))
-        return EXIT_USAGE
-    except Exception as e:  # keep the one-JSON-document contract even on crashes
-        import traceback
-        _emit({"error": "%s: %s" % (type(e).__name__, e), "traceback": traceback.format_exc()},
-              getattr(a, "pretty", False))
-        return EXIT_VERIFY
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    p.set_defaults(fn=_guarded(cmd_cache))

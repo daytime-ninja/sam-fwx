@@ -4,7 +4,7 @@ import os
 import random
 import struct
 
-from exynos_fw import bootimg, ecdsa, trustlet, tzar
+from sam_fwx.fw import bootimg, ecdsa, trustlet, tzar
 
 
 # ---- RSA helpers (test-only key generation) ----------------------------------------------------

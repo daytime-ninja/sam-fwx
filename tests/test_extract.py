@@ -12,8 +12,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from exynos_sboot import analyze, extract, find_footers, demangle_signature  # noqa: E402
-from exynos_sboot.footer import FOOTER_SIZE  # noqa: E402
+from sam_fwx.sboot import analyze, extract, find_footers, demangle_signature  # noqa: E402
+from sam_fwx.sboot.footer import FOOTER_SIZE  # noqa: E402
 
 BLK = 0x1000
 
@@ -365,13 +365,13 @@ def _synthetic_code(base, n_funcs=24, n_strings=24):
 
 @pytest.mark.parametrize("base", [0xF4800000, 0x02200000, 0xFFFFFFFFF0000000])
 def test_elf_base_found_by_pointer_vote(base):
-    from exynos_sboot import elfwrap
+    from sam_fwx.sboot import elfwrap
     info = elfwrap.locate("bootloader", _synthetic_code(base))
     assert info and info["base"] == base and info["entry"] == base and info["bits"] == 64
 
 
 def test_elf_header_fields():
-    from exynos_sboot import elfwrap
+    from sam_fwx.sboot import elfwrap
     blob = _synthetic_code(0x8F000000)
     elf, info = elfwrap.wrap("bootloader", blob)
     assert elf[:6] == b"\x7fELF\x02\x01"
@@ -384,7 +384,7 @@ def test_elf_header_fields():
 
 
 def test_elf_acpm_vector_table_with_leading_padding():
-    from exynos_sboot import elfwrap
+    from sam_fwx.sboot import elfwrap
     fw = struct.pack("<4I", 0x9000, 0x81, 0x13A1, 0xB5) + b"\x00\xbf" * 0x1000
     elf, info = elfwrap.wrap("acpm_fw", b"\0" * 0xC00 + fw)
     assert (info["bits"], info["base"], info["entry"], info["skip"]) == (32, 0, 0x81, 0xC00)
@@ -394,7 +394,7 @@ def test_elf_acpm_vector_table_with_leading_padding():
 
 
 def test_elf_plugin_header_and_el3_descriptor():
-    from exynos_sboot import elfwrap
+    from sam_fwx.sboot import elfwrap
     dtp = b"PLUG-IN-SIP\0" + struct.pack("<I", 0xD503201F) + struct.pack("<Q", 0xC2800000) + b"\0" * 64
     info = elfwrap.locate("dtp", dtp)
     assert (info["base"], info["entry"]) == (0xC2800000, 0xC280000C)
@@ -403,7 +403,7 @@ def test_elf_plugin_header_and_el3_descriptor():
 
 
 def test_elf_epbl_fallbacks():
-    from exynos_sboot import elfwrap
+    from sam_fwx.sboot import elfwrap
     # two build strings, each referenced by one absolute pointer
     body = bytearray(b"\x98\0\0\0" + b"\0" * 4 + b"daeh" + b"\0" * 4 + struct.pack("<I", 0xD503201F) * 60)
     s1 = len(body); body += b"v2.6(release):abc\0"
@@ -422,7 +422,7 @@ def test_elf_epbl_fallbacks():
 
 def test_elf_not_guessed_for_data():
     import hashlib as _h
-    from exynos_sboot import elfwrap
+    from sam_fwx.sboot import elfwrap
     noise = b"".join(_h.sha256(bytes([i, j])).digest() for i in range(64) for j in range(16))
     assert elfwrap.locate("ssp", noise) is None
     assert elfwrap.locate("smap", b"\0" * 0x4000) is None

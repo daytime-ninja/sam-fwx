@@ -15,6 +15,7 @@ CSC_*/
 extracted/
 pk_out/
 layout.json
+.sam_fwx_cache/
 
 # IDA / analysis artefacts
 *.i64

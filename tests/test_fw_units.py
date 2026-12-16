@@ -1,4 +1,4 @@
-"""Unit tests for the exynos_fw building blocks (synthetic data, no firmware needed)."""
+"""Unit tests for the sam_fwx.fw building blocks (synthetic data, no firmware needed)."""
 import hashlib
 import io
 import struct
@@ -7,9 +7,9 @@ import zlib
 
 import pytest
 
-from exynos_fw import avb, ecdsa, erofs, lz4, sepolicy_bin, sparse, validate
-from exynos_fw.pipeline import parse_tzrc
-from exynos_fw.xxh import xxh32
+from sam_fwx.fw import avb, ecdsa, erofs, lz4, sepolicy_bin, sparse, validate
+from sam_fwx.fw.pipeline import parse_tzrc
+from sam_fwx.fw.xxh import xxh32
 
 
 def test_xxh32_vectors():
